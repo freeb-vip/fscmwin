@@ -437,3 +437,31 @@ func TestRestartInterruptsPrintingAndKeepsAudit(t *testing.T) {
 		t.Fatalf("expected pending local audit, jobs=%+v err=%v", pending, err)
 	}
 }
+
+func TestBoxMarkHundredCopiesAndDurableLookup(t *testing.T) {
+	cfg := Config{JobsPath: filepath.Join(t.TempDir(), "jobs.db")}
+	service, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := Request{IdempotencyKey: "box-100", Kind: "manufacturer_box_mark", Copies: 100, BoxMarks: []BoxMark{{BoxPlanID: 1, BoxQRPayload: "BOX1"}}}
+	first, _, err := service.Create(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.Close()
+	service, err = New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	found, ok := service.Lookup(req.IdempotencyKey)
+	if !ok || found.ID != first.ID {
+		t.Fatal("restart lost idempotent task")
+	}
+	req.IdempotencyKey = "box-101"
+	req.Copies = 101
+	if _, _, err = service.Create(req); err == nil {
+		t.Fatal("101 copies allowed")
+	}
+}

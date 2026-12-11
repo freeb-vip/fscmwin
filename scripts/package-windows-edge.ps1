@@ -95,7 +95,7 @@ $publishArgs = @(
     "src/Fscm.Edge.Win/Fscm.Edge.Win.csproj",
     "-c", $Configuration,
     "-r", $RuntimeIdentifier,
-    "--self-contained", "false",
+    "--self-contained", "true",
     "-o", $OutputDir
 )
 if ($NoRestore) {
@@ -139,7 +139,7 @@ $launcherPublishArgs = @(
     "src/Fscm.Edge.UpdateLauncher/Fscm.Edge.UpdateLauncher.csproj",
     "-c", $Configuration,
     "-r", $RuntimeIdentifier,
-    "--self-contained", "false",
+    "--self-contained", "true",
     "-o", $launcherOutputDir
 )
 if ($NoRestore) {

@@ -350,3 +350,29 @@ func TestDirectPrintRejectsIncompleteQuadBoxMarkWithoutPersisting(t *testing.T) 
 		t.Fatalf("invalid quad box mark persisted jobs: %+v", service.Jobs())
 	}
 }
+
+func TestDirectPrintLookupNeverEnqueuesAndDoesNotRequireCurrentTemplate(t *testing.T) {
+	service, availability := newDirectPrintTestService(t)
+	job, _, err := service.Create(printing.Request{IdempotencyKey: "lookup-1", Kind: "manual_text", Text: "Test", Copies: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := len(service.Jobs())
+	result := performDirectPrintRequest(t, service, availability, map[string]any{"lookup_only": true, "idempotency_key": "lookup-1"})
+	var body struct {
+		Found bool `json:"found"`
+		Job   struct {
+			ID string `json:"id"`
+		} `json:"job"`
+	}
+	if result.Code != 200 || json.Unmarshal(result.Body.Bytes(), &body) != nil || !body.Found || body.Job.ID != job.ID {
+		t.Fatalf("lookup failed: %d %s", result.Code, result.Body.String())
+	}
+	result = performDirectPrintRequest(t, service, availability, map[string]any{"lookup_only": true, "idempotency_key": "not-accepted"})
+	if result.Code != 200 || json.Unmarshal(result.Body.Bytes(), &body) != nil || body.Found {
+		t.Fatalf("missing task lookup failed: %s", result.Body.String())
+	}
+	if len(service.Jobs()) != before {
+		t.Fatal("lookup enqueued a print task")
+	}
+}

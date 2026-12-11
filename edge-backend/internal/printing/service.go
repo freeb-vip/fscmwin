@@ -16,7 +16,7 @@ const MaxCopiesPerContent = 5
 
 var (
 	ErrIdempotencyConflict = errors.New("idempotency key already belongs to a different print request")
-	ErrPrintCopiesExceeded = errors.New("print protection blocked more than 5 copies of the same content")
+	ErrPrintCopiesExceeded = errors.New("print protection blocked copies above the content limit")
 )
 
 type Config struct {
@@ -357,6 +357,23 @@ func (s *Service) CancelRemoteBatch(batchID uint) ([]Job, error) {
 	}
 	return affected, nil
 }
+
+// Lookup never enqueues work and survives restart through the existing durable job store.
+func (s *Service) Lookup(idempotencyKey string) (Job, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	id, ok := s.keys[strings.TrimSpace(idempotencyKey)]
+	if !ok {
+		return Job{}, false
+	}
+	for _, job := range s.jobs {
+		if job.ID == id {
+			return job, true
+		}
+	}
+	return Job{}, false
+}
+
 func (s *Service) Create(req Request) (Job, bool, error) {
 	return s.create(req, 0, "")
 }
@@ -429,7 +446,7 @@ func (s *Service) create(req Request, remoteJobID uint, leaseToken string) (Job,
 	if err != nil {
 		return Job{}, false, err
 	}
-	if s.exceedsActiveOrBatchCopyLimit(req.RemoteBatchID, requestedCopies) {
+	if s.exceedsActiveOrBatchCopyLimit(req.RemoteBatchID, requestedCopies, req.Kind) {
 		return Job{}, false, ErrPrintCopiesExceeded
 	}
 	id := strings.TrimSpace(req.JobID)
@@ -473,12 +490,16 @@ func resolveTemplateID(id, defaultID string) string {
 }
 
 func requestContentCopies(req Request) (map[string]int, error) {
+	limit := MaxCopiesPerContent
+	if req.Kind == "manufacturer_box_mark" {
+		limit = 100
+	}
 	result := make(map[string]int)
 	add := func(content string, copies int) error {
 		if copies < 1 {
 			copies = 1
 		}
-		if copies > MaxCopiesPerContent {
+		if copies > limit {
 			return ErrPrintCopiesExceeded
 		}
 		content = strings.TrimSpace(content)
@@ -486,13 +507,13 @@ func requestContentCopies(req Request) (map[string]int, error) {
 			return nil
 		}
 		result[content] += copies
-		if result[content] > MaxCopiesPerContent {
+		if result[content] > limit {
 			return ErrPrintCopiesExceeded
 		}
 		return nil
 	}
 
-	if req.Copies > MaxCopiesPerContent {
+	if req.Copies > limit {
 		return nil, ErrPrintCopiesExceeded
 	}
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
@@ -537,7 +558,11 @@ func jobContentCopies(job Job) map[string]int {
 	return result
 }
 
-func (s *Service) exceedsActiveOrBatchCopyLimit(batchID *uint, requested map[string]int) bool {
+func (s *Service) exceedsActiveOrBatchCopyLimit(batchID *uint, requested map[string]int, kinds ...string) bool {
+	limit := MaxCopiesPerContent
+	if len(kinds) > 0 && kinds[0] == "manufacturer_box_mark" {
+		limit = 100
+	}
 	accumulated := make(map[string]int)
 	for _, job := range s.jobs {
 		sameBatch := batchID != nil && job.RemoteBatchID != nil && *batchID == *job.RemoteBatchID
@@ -550,7 +575,7 @@ func (s *Service) exceedsActiveOrBatchCopyLimit(batchID *uint, requested map[str
 		}
 	}
 	for content, copies := range requested {
-		if accumulated[content]+copies > MaxCopiesPerContent {
+		if accumulated[content]+copies > limit {
 			return true
 		}
 	}

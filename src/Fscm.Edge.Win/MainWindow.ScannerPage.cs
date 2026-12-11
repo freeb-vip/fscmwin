@@ -47,7 +47,7 @@ internal sealed class ScannerCaptureCoordinator : IDisposable
     public async Task StartAsync()
     {
         if (_started) { await RefreshAsync(); return; }
-        _ingress = new ScannerIngressDispatcher(_runtime); _raw = new RawInputScannerService(_window, Configuration); _raw.FrameCaptured += (_, frame) => _ingress.TrySubmit(frame); _raw.DevicesChanged += (_, _) => { RebuildCandidates(); _ = SynchronizeAsync(); }; RestartSerial(); _started = true; RebuildCandidates(); await SynchronizeAsync();
+        _ingress = new ScannerIngressDispatcher(_runtime); _ingress.StatusChanged += (_, _) => { LastError = _ingress.LastError; StatusChanged?.Invoke(this, EventArgs.Empty); }; _raw = new RawInputScannerService(_window, Configuration); _raw.FrameCaptured += (_, frame) => _ingress.TrySubmit(frame); _raw.DevicesChanged += (_, _) => { RebuildCandidates(); _ = SynchronizeAsync(); }; RestartSerial(); _started = true; RebuildCandidates(); await SynchronizeAsync();
     }
     public async Task RefreshAsync() { _raw?.RefreshDevices(); RebuildCandidates(); await SynchronizeAsync(); }
     public async Task SaveAsync(bool enabled, IEnumerable<ScannerDeviceRow> rows)
@@ -68,16 +68,19 @@ internal sealed class ScannerCaptureCoordinator : IDisposable
         foreach (ScannerDeviceConfiguration item in devices.OrderBy(item => item.DisplayName, StringComparer.CurrentCultureIgnoreCase)) { if (saved.TryGetValue(item.Fingerprint, out ScannerDeviceConfiguration? existing)) { item.Enabled = existing.Enabled; item.Excluded = existing.Excluded; if (!string.IsNullOrWhiteSpace(existing.DisplayName)) item.DisplayName = existing.DisplayName; } Candidates.Add(new ScannerDeviceRow { Enabled = item.Enabled, Excluded = item.Excluded, Name = item.DisplayName, Transport = item.Transport.ToUpperInvariant(), VidPid = string.IsNullOrWhiteSpace(item.VendorId) ? "-" : $"{item.VendorId}:{item.ProductId}", WindowsState = item.ConnectionState, Fingerprint = item.Fingerprint, Identity = item.IdentityConfidence, Configuration = item }); }
         CandidatesChanged?.Invoke(this, EventArgs.Empty);
     }
+    private readonly SemaphoreSlim _synchronization = new(1, 1);
     private async Task SynchronizeAsync()
     {
+        await _synchronization.WaitAsync();
         try
         {
             Configuration = ScannerConfigurationService.Normalize(Configuration);
-            await _runtime.ApplyScannerConfigurationAsync(Configuration).ConfigureAwait(false); List<ScannerDeviceSnapshot> enabled = Candidates.Where(item => ScannerDevicePolicy.IsActive(item.Configuration)).Select(item => new ScannerDeviceSnapshot { Fingerprint = item.Fingerprint, Transport = item.Configuration.Transport, SystemPath = item.Configuration.SystemPath, VendorId = item.Configuration.VendorId, ProductId = item.Configuration.ProductId, Name = item.Name, State = item.Configuration.ConnectionState, IdentityConfidence = item.Identity }).ToList(); await _runtime.UpdateScannerDevicesAsync(enabled).ConfigureAwait(false); ScannerStatus status = await _runtime.GetScannerStatusAsync().ConfigureAwait(false);
-            List<ScannerBindingStatus> bindingsSnapshot = status.Bindings ?? []; List<ScannerDeviceSnapshot> devicesSnapshot = status.Devices ?? []; RegisteredCount = devicesSnapshot.Count; Pending = status.Pending; DeadLetters = status.DeadLetters; LastError = status.LastError; Dictionary<string, string> bindings = bindingsSnapshot.ToDictionary(item => item.DeviceFingerprint, item => item.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparer.OrdinalIgnoreCase); HashSet<string> registered = devicesSnapshot.Select(item => item.Fingerprint).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (ScannerDeviceRow item in Candidates) { item.Registration = ScannerDevicePolicy.IsActive(item.Configuration) ? (registered.Contains(item.Fingerprint) ? "Registered" : "Syncing") : "Disabled"; item.BoundUser = bindings.TryGetValue(item.Fingerprint, out string? user) ? user : "-"; } StatusText = $"Local edge: {status.Health}";
+            await _runtime.ApplyScannerConfigurationAsync(Configuration); List<ScannerDeviceSnapshot> enabled = Candidates.Where(item => ScannerDevicePolicy.IsActive(item.Configuration)).Select(item => new ScannerDeviceSnapshot { Fingerprint = item.Fingerprint, Transport = item.Configuration.Transport, SystemPath = item.Configuration.SystemPath, VendorId = item.Configuration.VendorId, ProductId = item.Configuration.ProductId, Name = item.Name, State = item.Configuration.ConnectionState, IdentityConfidence = item.Identity }).ToList(); await _runtime.UpdateScannerDevicesAsync(enabled); ScannerStatus status = await _runtime.GetScannerStatusAsync();
+            List<ScannerBindingStatus> bindingsSnapshot = status.Bindings ?? []; List<ScannerDeviceSnapshot> devicesSnapshot = status.Devices ?? []; RegisteredCount = status.RegisteredDevices?.Count ?? 0; Pending = status.Pending; DeadLetters = status.DeadLetters; LastError = string.IsNullOrWhiteSpace(status.LastError) ? _ingress?.LastError ?? string.Empty : status.LastError; Dictionary<string, string> bindings = bindingsSnapshot.ToDictionary(item => item.DeviceFingerprint, item => item.UserId.ToString(System.Globalization.CultureInfo.InvariantCulture), StringComparer.OrdinalIgnoreCase); HashSet<string> registered = (status.RegisteredDevices ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (ScannerDeviceRow item in Candidates) { item.Registration = ScannerDevicePolicy.IsActive(item.Configuration) ? (registered.Contains(item.Fingerprint) ? "Center registered" : "Pending center confirmation") : "Disabled"; item.BoundUser = bindings.TryGetValue(item.Fingerprint, out string? user) ? user : "-"; } StatusText = $"Local edge: {status.Health}";
         }
         catch (Exception ex) { LastError = ex.Message; StatusText = "Windows discovery is active; local edge synchronization is unavailable"; foreach (ScannerDeviceRow item in Candidates) item.Registration = ScannerDevicePolicy.IsActive(item.Configuration) ? "Sync failed" : "Disabled"; }
+        finally { _synchronization.Release(); }
         StatusChanged?.Invoke(this, EventArgs.Empty);
     }
     public void Dispose() { _raw?.Dispose(); _serial?.Dispose(); _ingress?.Dispose(); }

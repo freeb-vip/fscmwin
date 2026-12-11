@@ -98,7 +98,7 @@ func TestJobQRCodeStartsAndEndsScannerWork(t *testing.T) {
 	afterEnd, err := coordinator.Input(t.Context(), Input{
 		CaptureID: "order-2", DeviceFingerprint: "gun", Payload: "ORDER-101",
 	})
-	if err != nil || afterEnd.Outcome != "rejected" {
+	if err != nil || afterEnd.Outcome != "queued" {
 		t.Fatalf("after-end result=%+v err=%v", afterEnd, err)
 	}
 }

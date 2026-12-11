@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fscm-edge/internal/catalog"
+	"io"
 	"net/http"
+	"reflect"
 	"strings"
+	"time"
 
 	"fscm-edge/internal/printing"
 	"fscm-edge/internal/registry"
@@ -60,6 +65,7 @@ func createWebLabelJob(c *gin.Context, service *printing.Service, availability *
 }
 
 type directPrintRequest struct {
+	LookupOnly      bool            `json:"lookup_only"`
 	Source          string          `json:"source"`
 	TemplateCode    string          `json:"template_code"`
 	Copies          int             `json:"copies"`
@@ -93,23 +99,41 @@ type directBoxMarkPayload struct {
 
 type directPrintAuthorizer func(context.Context, string) error
 
-func createDirectPrintJob(c *gin.Context, service *printing.Service, availability *printerAvailability, authorize directPrintAuthorizer) {
-	authorization := strings.TrimSpace(c.GetHeader("Authorization"))
-	if authorization == "" {
-		writeDirectPrintError(c, http.StatusUnauthorized, "DIRECT_PRINT_UNAUTHORIZED", "Authorization is required.")
-		return
+func createDirectPrintJob(c *gin.Context, service *printing.Service, availability *printerAvailability, authorize directPrintAuthorizer, managers ...*catalog.Manager) {
+	var manager *catalog.Manager
+	if len(managers) > 0 {
+		manager = managers[0]
 	}
-	if authorize == nil {
-		writeDirectPrintError(c, http.StatusServiceUnavailable, "DIRECT_PRINT_AUTH_UNAVAILABLE", "Direct print authorization is unavailable.")
-		return
-	}
-	if err := authorize(c.Request.Context(), authorization); err != nil {
-		if errors.Is(err, registry.ErrMobilePrintUnauthorized) || errors.Is(err, registry.ErrMobilePrintNodeMissing) {
-			writeDirectPrintError(c, http.StatusForbidden, "DIRECT_PRINT_FORBIDDEN", "The mobile user cannot print through this edge node.")
-		} else {
-			writeDirectPrintError(c, http.StatusServiceUnavailable, "DIRECT_PRINT_AUTH_UNAVAILABLE", "The center service could not authorize direct printing.")
+	leased := c.GetHeader("X-FSCM-Offline-Lease") != ""
+	if leased {
+		body, err := io.ReadAll(io.LimitReader(c.Request.Body, 1024*1024+1))
+		if err != nil || len(body) > 1024*1024 || manager == nil {
+			writeDirectPrintError(c, 403, "PRINT_LEASE_INVALID", "离线打印授权不可用")
+			return
 		}
-		return
+		if err = manager.AuthorizePrintLease(c.Request, body); err != nil {
+			writeDirectPrintError(c, 403, "PRINT_LEASE_INVALID", err.Error())
+			return
+		}
+		c.Request.Body = io.NopCloser(bytes.NewReader(body))
+	} else {
+		authorization := strings.TrimSpace(c.GetHeader("Authorization"))
+		if authorization == "" {
+			writeDirectPrintError(c, http.StatusUnauthorized, "DIRECT_PRINT_UNAUTHORIZED", "Authorization is required.")
+			return
+		}
+		if authorize == nil {
+			writeDirectPrintError(c, http.StatusServiceUnavailable, "DIRECT_PRINT_AUTH_UNAVAILABLE", "Direct print authorization is unavailable.")
+			return
+		}
+		if err := authorize(c.Request.Context(), authorization); err != nil {
+			if errors.Is(err, registry.ErrMobilePrintUnauthorized) || errors.Is(err, registry.ErrMobilePrintNodeMissing) {
+				writeDirectPrintError(c, http.StatusForbidden, "DIRECT_PRINT_FORBIDDEN", "The mobile user cannot print through this edge node.")
+			} else {
+				writeDirectPrintError(c, http.StatusServiceUnavailable, "DIRECT_PRINT_AUTH_UNAVAILABLE", "The center service could not authorize direct printing.")
+			}
+			return
+		}
 	}
 	var request directPrintRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
@@ -117,6 +141,19 @@ func createDirectPrintJob(c *gin.Context, service *printing.Service, availabilit
 		return
 	}
 
+	if request.LookupOnly {
+		if strings.TrimSpace(request.IdempotencyKey) == "" {
+			writeDirectPrintError(c, 400, "IDEMPOTENCY_KEY_REQUIRED", "idempotency_key is required")
+			return
+		}
+		job, found := service.Lookup(request.IdempotencyKey)
+		if !found {
+			c.JSON(200, gin.H{"status": "not_found", "found": false})
+			return
+		}
+		c.JSON(200, gin.H{"status": job.Status, "found": true, "job": gin.H{"id": job.ID, "status": job.Status}})
+		return
+	}
 	request.TemplateCode = strings.TrimSpace(request.TemplateCode)
 	request.IdempotencyKey = strings.TrimSpace(request.IdempotencyKey)
 	if request.TemplateCode == "" {
@@ -127,8 +164,8 @@ func createDirectPrintJob(c *gin.Context, service *printing.Service, availabilit
 		writeDirectPrintError(c, http.StatusBadRequest, "IDEMPOTENCY_KEY_REQUIRED", "idempotency_key is required.")
 		return
 	}
-	if request.Copies < 1 || request.Copies > printing.MaxCopiesPerContent {
-		writeDirectPrintError(c, http.StatusBadRequest, "INVALID_LABEL_COPIES", "copies must be between 1 and 5.")
+	if request.Copies < 1 || request.Copies > 100 {
+		writeDirectPrintError(c, http.StatusBadRequest, "INVALID_LABEL_COPIES", "copies must be between 1 and 100.")
 		return
 	}
 	if len(request.PayloadSnapshot) == 0 || string(request.PayloadSnapshot) == "null" {
@@ -212,6 +249,26 @@ func createDirectPrintJob(c *gin.Context, service *printing.Service, availabilit
 			writeDirectPrintError(c, http.StatusBadRequest, "INVALID_BOX_MARK_PAYLOAD", "A supported manufacturer box mark payload and at least one item are required.")
 			return
 		}
+		if manager != nil {
+			status, err := manager.Status()
+			if err != nil || !status.Ready || !status.BoxLabelsReady || status.LastSuccessfulSyncAt.IsZero() || time.Since(status.LastSuccessfulSyncAt) > 8*time.Hour || time.Since(status.LastSuccessfulSyncAt) < -5*time.Minute {
+				writeDirectPrintError(c, 409, "BOX_SNAPSHOT_STALE", "箱唛快照不可用或已过期，请同步后打印")
+				return
+			}
+			for _, mark := range payload.Items {
+				label, err := manager.GetBoxLabel(mark.BoxPlanID)
+				if err != nil || label == nil || !label.DetailComplete || !label.Printable || label.PrintSnapshot == nil || label.AliasTargetBoxPlanID != nil {
+					writeDirectPrintError(c, 409, "BOX_LABEL_CHANGED", "箱唛状态或映射已变化，请重新查询")
+					return
+				}
+				frozen, _ := json.Marshal(label.PrintSnapshot)
+				var expected printing.BoxMark
+				if json.Unmarshal(frozen, &expected) != nil || !reflect.DeepEqual(expected, mark) {
+					writeDirectPrintError(c, 409, "BOX_LABEL_CHANGED", "箱唛打印内容已变化，请重新查询")
+					return
+				}
+			}
+		}
 		printRequest.Kind = "manufacturer_box_mark"
 		printRequest.BoxMarks = payload.Items
 		if code := validateManufacturerBoxMarkRequest(printRequest, service.Templates(), availability); code != "" {
@@ -270,7 +327,7 @@ func createManualTextJob(c *gin.Context, service *printing.Service, availability
 	if request.Copies < 1 {
 		request.Copies = 1
 	}
-	if request.Copies > printing.MaxCopiesPerContent {
+	if request.Copies > 100 {
 		c.JSON(http.StatusBadRequest, gin.H{"code": "INVALID_LABEL_COPIES", "message": "打印份数必须在 1 到 5 之间。"})
 		return
 	}

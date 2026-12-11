@@ -166,6 +166,25 @@ func (s *Store) captureResult(id string) (InputResult, bool, error) {
 	if err := json.Unmarshal(payload, &result); err != nil {
 		return InputResult{}, false, err
 	}
+	if result.Outcome == "queued" {
+		var reason string
+		err := s.db.QueryRow(`SELECT last_error FROM scanner_outbox WHERE id=?`, result.EventID).Scan(&reason)
+		if err == nil {
+			result.Message = reason
+		} else if err == sql.ErrNoRows {
+			deadErr := s.db.QueryRow(`SELECT reason FROM scanner_dead_letters WHERE id=?`, result.EventID).Scan(&reason)
+			if deadErr == nil {
+				result.Outcome = "failed"
+				result.Message = reason
+			} else if deadErr == sql.ErrNoRows {
+				result.Outcome = "uploaded"
+			} else {
+				return InputResult{}, false, deadErr
+			}
+		} else {
+			return InputResult{}, false, err
+		}
+	}
 	return result, true, nil
 }
 
@@ -247,4 +266,52 @@ func (s *Store) queueStatus() (pending, dead int, lastError string) {
 		_ = s.db.QueryRow(`SELECT last_error FROM scanner_outbox WHERE last_error<>'' ORDER BY next_attempt_at DESC LIMIT 1`).Scan(&lastError)
 	}
 	return
+}
+
+// enqueueCapture commits the receipt and upload together so a lost response is safe to retry.
+func (s *Store) enqueueCapture(captureID, eventID string, event interface{}, result InputResult) error {
+	body, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	receipt, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var count int
+	if err = tx.QueryRow(`SELECT COUNT(*) FROM scanner_outbox`).Scan(&count); err != nil {
+		return err
+	}
+	if count >= 10000 {
+		return fmt.Errorf("scanner outbox capacity reached")
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err = tx.Exec(`INSERT OR IGNORE INTO scanner_outbox(id,event_type,payload,created_at,next_attempt_at) VALUES(?,?,?,?,?)`, eventID, "scanner.scan", body, now, now); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`INSERT INTO scanner_capture_results(capture_id,payload,created_at) VALUES(?,?,?)`, captureID, receipt, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// RetryEvent only requeues an existing transient failure; terminal dead letters remain untouched.
+func (s *Store) RetryEvent(id string) error {
+	result, err := s.db.Exec(`UPDATE scanner_outbox SET next_attempt_at=? WHERE id=? AND last_error<>''`, time.Now().UTC().Format(time.RFC3339Nano), id)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return fmt.Errorf("retryable scanner event not found")
+	}
+	return nil
 }

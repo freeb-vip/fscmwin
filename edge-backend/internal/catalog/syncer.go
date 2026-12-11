@@ -36,7 +36,16 @@ type Manager struct {
 }
 
 func NewManager(cfg Config, store *Store) *Manager {
-	return &Manager{cfg: cfg, store: store, client: &http.Client{Timeout: 30 * time.Second}}
+	m := &Manager{cfg: cfg, store: store, client: &http.Client{Timeout: 30 * time.Second}}
+	if store == nil {
+		return m
+	}
+	store.db.Exec(`CREATE TABLE IF NOT EXISTS catalog_trusted_keys(namespace_id INTEGER,node_id TEXT,public_key TEXT,PRIMARY KEY(namespace_id,node_id))`)
+	var encoded string
+	if store.db.QueryRow(`SELECT public_key FROM catalog_trusted_keys WHERE namespace_id=? AND node_id=?`, cfg.NamespaceID, cfg.NodeID).Scan(&encoded) == nil {
+		m.SetTicketPublicKey(encoded)
+	}
+	return m
 }
 
 func (m *Manager) Start(ctx context.Context) {
@@ -57,6 +66,10 @@ func (m *Manager) Start(ctx context.Context) {
 // OnRemoteRevision is called from the existing edge-node heartbeat response.
 func (m *Manager) OnRemoteRevision(revision uint64) {
 	status, err := m.Status()
+	if err == nil && revision == status.Revision && status.Ready && !status.ManualRefreshRequired {
+		_ = m.store.confirmRevision(m.cfg.NamespaceID, revision)
+		return
+	}
 	if err != nil || revision <= status.Revision || status.ManualRefreshRequired {
 		return
 	}
@@ -81,6 +94,7 @@ func (m *Manager) SetTicketPublicKey(encoded string) {
 	}
 	m.mu.Lock()
 	m.ticketKey = append(ed25519.PublicKey(nil), value...)
+	m.store.db.Exec(`INSERT INTO catalog_trusted_keys(namespace_id,node_id,public_key) VALUES(?,?,?) ON CONFLICT(namespace_id,node_id) DO UPDATE SET public_key=excluded.public_key`, m.cfg.NamespaceID, m.cfg.NodeID, encoded)
 	m.mu.Unlock()
 }
 

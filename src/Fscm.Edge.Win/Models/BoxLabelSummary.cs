@@ -5,11 +5,15 @@
 
 using System.ComponentModel;
 using System.Text.Json.Serialization;
+using System.Text.Json;
 
 namespace Fscm.Edge.Win.Models;
 
 public sealed class BoxLabelSummary : INotifyPropertyChanged
 {
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData { get; set; }
+
     private bool _isSelected;
 
     public event PropertyChangedEventHandler? PropertyChanged;

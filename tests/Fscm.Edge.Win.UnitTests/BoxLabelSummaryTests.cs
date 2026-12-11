@@ -12,6 +12,18 @@ namespace Fscm.Edge.Win.UnitTests;
 public sealed class BoxLabelSummaryTests
 {
     [Fact]
+    public void RoundTripPreservesMobileDetailExtensionFields()
+    {
+        const string payload = """{"id":7,"contract_version":2,"detail_complete":true,"lookup_aliases":["OLD"],"carton_size_cm":{"length":10,"width":20,"height":30},"relations":[{"type":"supplier_order","id":3,"historical":true}],"lifecycle_events":[{"action":"created"}]}""";
+        var label = JsonSerializer.Deserialize<BoxLabelSummary>(payload)!;
+        using var result = JsonDocument.Parse(JsonSerializer.Serialize(label));
+        Assert.True(result.RootElement.GetProperty("detail_complete").GetBoolean());
+        Assert.Equal(2, result.RootElement.GetProperty("contract_version").GetInt32());
+        Assert.Equal("OLD", result.RootElement.GetProperty("lookup_aliases")[0].GetString());
+        Assert.True(result.RootElement.GetProperty("relations")[0].GetProperty("historical").GetBoolean());
+    }
+
+    [Fact]
     public void IsSelectedRaisesPropertyChangedOnlyWhenValueChanges()
     {
         var label = new BoxLabelSummary();

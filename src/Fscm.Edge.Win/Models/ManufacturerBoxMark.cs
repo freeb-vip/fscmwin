@@ -3,12 +3,16 @@
 // Copyright (C) Leszek Pomianowski and WPF UI Contributors.
 // All Rights Reserved.
 
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace Fscm.Edge.Win.Models;
 
 public sealed class ManufacturerBoxMark
 {
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? AdditionalData { get; set; }
+
     [JsonPropertyName("box_plan_id")]
     public uint BoxPlanId { get; set; }
 

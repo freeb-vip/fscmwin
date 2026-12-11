@@ -162,3 +162,44 @@ func TestBindingAndWorkSessionSurviveRestart(t *testing.T) {
 		t.Fatalf("restart scan: %+v err=%v", result, err)
 	}
 }
+
+func TestScanWithoutSessionQueuesAndSurvivesRetry(t *testing.T) {
+	center := &fakeCenter{bindings: []registry.ScannerBinding{{ID: 1, UserID: 7, DeviceFingerprint: "gun"}}}
+	c, err := New(t.TempDir()+"/edge.db", center)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.ApplyConfig(Config{Enabled: true})
+	if err := c.UpdateDevices([]Device{{Fingerprint: "gun", State: "online"}}); err != nil {
+		t.Fatal(err)
+	}
+	c.sync(t.Context())
+	input := Input{CaptureID: "no-session", DeviceFingerprint: "gun", Payload: "ORDER123"}
+	first, err := c.Input(t.Context(), input)
+	if err != nil || first.Outcome != "queued" {
+		t.Fatalf("%+v %v", first, err)
+	}
+	second, err := c.Input(t.Context(), input)
+	if err != nil || second.EventID != first.EventID {
+		t.Fatalf("%+v %v", second, err)
+	}
+	items, err := c.store.due(50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scans := 0
+	for _, item := range items {
+		if item.EventType == "scanner.scan" {
+			scans++
+			var event map[string]interface{}
+			_ = json.Unmarshal(item.Payload, &event)
+			if event["work_session_id"] != float64(0) {
+				t.Fatal(event)
+			}
+		}
+	}
+	if scans != 1 {
+		t.Fatalf("scans=%d", scans)
+	}
+}

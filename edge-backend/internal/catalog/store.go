@@ -73,25 +73,43 @@ type BoxLabelReceiving struct {
 }
 
 type BoxMark struct {
-	BoxPlanID    uint     `json:"box_plan_id"`
-	SeaMark      string   `json:"sea_mark"`
-	Shop         string   `json:"shop"`
-	StyleCode    string   `json:"style_code"`
-	SKULines     []string `json:"sku_lines"`
-	Spec         string   `json:"spec"`
-	PCS          string   `json:"pcs"`
-	SKUBoxs      string   `json:"sku_boxs"`
-	Batch        string   `json:"batch"`
-	SKUQRPayload string   `json:"sku_qr_payload"`
-	SKUCode      string   `json:"sku_code"`
-	SKUName      string   `json:"sku_name"`
-	QtyPerBox    int      `json:"qty_per_box"`
-	BoxQRPayload string   `json:"box_qr_payload"`
-	BoxUID       string   `json:"box_uid"`
-	InboundCode  string   `json:"inbound_code"`
+	CartonSizeCM      json.RawMessage `json:"carton_size_cm,omitempty"`
+	Manufacturer      json.RawMessage `json:"manufacturer,omitempty"`
+	SupplierOrderCode string          `json:"supplier_order_code,omitempty"`
+	PurchaseOrderCode string          `json:"purchase_order_code,omitempty"`
+	ProductCode       string          `json:"product_code,omitempty"`
+	BoxPlanID         uint            `json:"box_plan_id"`
+	SeaMark           string          `json:"sea_mark"`
+	Shop              string          `json:"shop"`
+	StyleCode         string          `json:"style_code"`
+	SKULines          []string        `json:"sku_lines"`
+	Spec              string          `json:"spec"`
+	PCS               string          `json:"pcs"`
+	SKUBoxs           string          `json:"sku_boxs"`
+	Batch             string          `json:"batch"`
+	SKUQRPayload      string          `json:"sku_qr_payload"`
+	SKUCode           string          `json:"sku_code"`
+	SKUName           string          `json:"sku_name"`
+	QtyPerBox         int             `json:"qty_per_box"`
+	BoxQRPayload      string          `json:"box_qr_payload"`
+	BoxUID            string          `json:"box_uid"`
+	InboundCode       string          `json:"inbound_code"`
 }
 
 type BoxLabel struct {
+	JifengAliases          []string          `json:"jifeng_aliases,omitempty"`
+	ContractVersion        int               `json:"contract_version"`
+	DetailComplete         bool              `json:"detail_complete"`
+	QtyPerCarton           int               `json:"qty_per_carton"`
+	ActualBoxQty           int               `json:"actual_box_qty"`
+	CartonSizeCM           json.RawMessage   `json:"carton_size_cm,omitempty"`
+	DimensionsSource       string            `json:"dimensions_source,omitempty"`
+	LineageID              string            `json:"lineage_id,omitempty"`
+	AliasTargetBoxPlanID   *uint             `json:"alias_target_box_plan_id,omitempty"`
+	AliasHistory           json.RawMessage   `json:"alias_history,omitempty"`
+	LifecycleEvents        json.RawMessage   `json:"lifecycle_events,omitempty"`
+	Relations              json.RawMessage   `json:"relations,omitempty"`
+	LookupAliases          []string          `json:"lookup_aliases,omitempty"`
 	ID                     uint              `json:"id"`
 	LabelCode              string            `json:"label_code"`
 	BoxUID                 string            `json:"box_uid"`
@@ -117,6 +135,10 @@ type BoxLabel struct {
 }
 
 type BoxLabelFilter struct {
+	SearchMode                                                    string
+	SmartKeyword                                                  string
+	SmartExact                                                    bool
+	SmartKind                                                     string
 	Keyword, ConsolidationOrderCode, StatusGroup, ReceivingStatus string
 	ProductID, SKUID, ConsolidationOrderID                        uint
 	Page, PageSize                                                int
@@ -139,6 +161,7 @@ type Status struct {
 	State                 string    `json:"state"`
 	Revision              uint64    `json:"revision"`
 	ActiveGeneration      int64     `json:"active_generation"`
+	LastSuccessfulSyncAt  time.Time `json:"last_successful_sync_at,omitempty"`
 	LastFullSyncAt        time.Time `json:"last_full_sync_at,omitempty"`
 	LastError             string    `json:"last_error,omitempty"`
 	BoxLabelCount         int64     `json:"box_label_count"`
@@ -225,6 +248,12 @@ CREATE TABLE IF NOT EXISTS catalog_box_labels (
   generation INTEGER NOT NULL,
   PRIMARY KEY(namespace_id, id, generation)
 );
+CREATE TABLE IF NOT EXISTS catalog_box_label_codes (
+ namespace_id INTEGER NOT NULL, generation INTEGER NOT NULL, box_label_id INTEGER NOT NULL,
+ kind TEXT NOT NULL, code TEXT NOT NULL COLLATE NOCASE,
+ PRIMARY KEY(namespace_id,generation,box_label_id,kind,code)
+);
+CREATE INDEX IF NOT EXISTS idx_box_label_code_search ON catalog_box_label_codes(namespace_id,generation,kind,code COLLATE NOCASE,box_label_id);
 CREATE TABLE IF NOT EXISTS catalog_box_label_skus (
   namespace_id INTEGER NOT NULL,
   box_label_id INTEGER NOT NULL,
@@ -260,7 +289,72 @@ CREATE INDEX IF NOT EXISTS idx_catalog_box_label_skus_product ON catalog_box_lab
 			}
 		}
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if !s.hasColumn("catalog_meta", "last_successful_sync_at") {
+		if _, err = s.db.Exec(`ALTER TABLE catalog_meta ADD COLUMN last_successful_sync_at TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+		if _, err = s.db.Exec(`UPDATE catalog_meta SET last_successful_sync_at=last_full_sync_at`); err != nil {
+			return err
+		}
+	}
+	if !s.hasColumn("catalog_box_labels", "management_version") {
+		if _, err = s.db.Exec(`ALTER TABLE catalog_box_labels ADD COLUMN management_version INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if _, err = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_catalog_box_management ON catalog_box_labels(namespace_id,generation,management_version)`); err != nil {
+		return err
+	}
+	return s.backfillBoxLabelCodes()
+}
+
+// Upgrade persisted generations once; never scan JSON payloads on each search.
+func (s *Store) backfillBoxLabelCodes() error {
+	rows, err := s.db.Query(`SELECT namespace_id,generation,payload FROM catalog_box_labels b WHERE management_version=0 OR NOT EXISTS (SELECT 1 FROM catalog_box_label_codes c WHERE c.namespace_id=b.namespace_id AND c.generation=b.generation AND c.box_label_id=b.id)`)
+	if err != nil {
+		return err
+	}
+	type entry struct {
+		ns    uint
+		gen   int64
+		label BoxLabel
+	}
+	entries := []entry{}
+	for rows.Next() {
+		var e entry
+		var payload []byte
+		if err = rows.Scan(&e.ns, &e.gen, &payload); err != nil {
+			rows.Close()
+			return err
+		}
+		if err = json.Unmarshal(payload, &e.label); err != nil {
+			rows.Close()
+			return err
+		}
+		entries = append(entries, e)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, e := range entries {
+		if err = upsertBoxLabelTx(tx, e.ns, e.gen, e.label); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) hasColumn(table, column string) bool {
@@ -286,10 +380,10 @@ func (s *Store) Status(namespaceID uint) (Status, error) {
 		return Status{}, err
 	}
 	var status Status
-	var full string
+	var full, synced string
 	var boxLabelsInitialized int
-	err := s.db.QueryRow(`SELECT active_generation, revision, last_full_sync_at, state, last_error, box_labels_initialized FROM catalog_meta WHERE namespace_id = ?`, namespaceID).
-		Scan(&status.ActiveGeneration, &status.Revision, &full, &status.State, &status.LastError, &boxLabelsInitialized)
+	err := s.db.QueryRow(`SELECT active_generation, revision, last_full_sync_at, state, last_error, box_labels_initialized, last_successful_sync_at FROM catalog_meta WHERE namespace_id = ?`, namespaceID).
+		Scan(&status.ActiveGeneration, &status.Revision, &full, &status.State, &status.LastError, &boxLabelsInitialized, &synced)
 	if err != nil {
 		return Status{}, err
 	}
@@ -302,6 +396,7 @@ func (s *Store) Status(namespaceID uint) (Status, error) {
 	if full != "" {
 		status.LastFullSyncAt, _ = time.Parse(time.RFC3339Nano, full)
 	}
+	status.LastSuccessfulSyncAt, _ = time.Parse(time.RFC3339Nano, synced)
 	return status, nil
 }
 
@@ -329,6 +424,9 @@ func (s *Store) BeginFullSync(namespaceID uint) (int64, error) {
 		return 0, err
 	}
 	if _, err = tx.Exec(`DELETE FROM catalog_box_label_skus WHERE namespace_id = ? AND generation = ?`, namespaceID, next); err != nil {
+		return 0, err
+	}
+	if _, err = tx.Exec(`DELETE FROM catalog_box_label_codes WHERE namespace_id = ? AND generation = ?`, namespaceID, next); err != nil {
 		return 0, err
 	}
 	if _, err = tx.Exec(`DELETE FROM catalog_box_labels WHERE namespace_id = ? AND generation = ?`, namespaceID, next); err != nil {
@@ -396,24 +494,8 @@ func (s *Store) UpsertBoxLabels(namespaceID uint, generation int64, items []BoxL
 	}
 	defer func() { _ = tx.Rollback() }()
 	for _, item := range items {
-		payload, marshalErr := json.Marshal(item)
-		if marshalErr != nil {
-			return marshalErr
-		}
-		consolidationID, consolidationCode := uint(0), ""
-		if item.ConsolidationOrder != nil {
-			consolidationID, consolidationCode = item.ConsolidationOrder.ID, item.ConsolidationOrder.Code
-		}
-		if _, err = tx.Exec(`INSERT INTO catalog_box_labels(namespace_id,id,label_code,box_uid,box_no,supplier_order_code,consolidation_order_id,consolidation_order_code,status_group,receiving_status,created_at,payload,generation) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(namespace_id,id,generation) DO UPDATE SET label_code=excluded.label_code,box_uid=excluded.box_uid,box_no=excluded.box_no,supplier_order_code=excluded.supplier_order_code,consolidation_order_id=excluded.consolidation_order_id,consolidation_order_code=excluded.consolidation_order_code,status_group=excluded.status_group,receiving_status=excluded.receiving_status,created_at=excluded.created_at,payload=excluded.payload`, namespaceID, item.ID, item.LabelCode, item.BoxUID, item.BoxNo, item.SupplierOrder.Code, consolidationID, consolidationCode, item.StatusGroup, item.Receiving.Status, item.CreatedAt.UTC().Format(time.RFC3339Nano), payload, generation); err != nil {
+		if err = upsertBoxLabelTx(tx, namespaceID, generation, item); err != nil {
 			return err
-		}
-		if _, err = tx.Exec(`DELETE FROM catalog_box_label_skus WHERE namespace_id=? AND box_label_id=? AND generation=?`, namespaceID, item.ID, generation); err != nil {
-			return err
-		}
-		for _, sku := range item.SKUItems {
-			if _, err = tx.Exec(`INSERT INTO catalog_box_label_skus(namespace_id,box_label_id,sku_id,product_id,sku_code,generation) VALUES(?,?,?,?,?,?) ON CONFLICT(namespace_id,box_label_id,sku_id,generation) DO UPDATE SET product_id=excluded.product_id,sku_code=excluded.sku_code`, namespaceID, item.ID, sku.SKUID, sku.ProductID, sku.SKUCode, generation); err != nil {
-				return err
-			}
 		}
 	}
 	return tx.Commit()
@@ -430,7 +512,38 @@ func (s *Store) CacheBoxLabels(namespaceID uint, items []BoxLabel) error {
 	if status.ActiveGeneration == 0 {
 		return fmt.Errorf("catalog is not initialized")
 	}
-	return s.UpsertBoxLabels(namespaceID, status.ActiveGeneration, items)
+	// A lightweight Web list cannot replace an existing complete synchronized detail.
+	existing := map[uint]bool{}
+	placeholders := make([]string, len(items))
+	args := []any{namespaceID, status.ActiveGeneration}
+	for i, item := range items {
+		placeholders[i] = "?"
+		args = append(args, item.ID)
+	}
+	rows, err := s.db.Query(`SELECT id FROM catalog_box_labels WHERE namespace_id=? AND generation=? AND management_version>=2 AND id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id uint
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[id] = true
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	accepted := make([]BoxLabel, 0, len(items))
+	for _, item := range items {
+		if (item.ContractVersion >= 2 && item.DetailComplete) || !existing[item.ID] {
+			accepted = append(accepted, item)
+		}
+	}
+	return s.UpsertBoxLabels(namespaceID, status.ActiveGeneration, accepted)
 }
 
 func (s *Store) CacheProducts(namespaceID uint, items []Product) error {
@@ -468,7 +581,7 @@ func (s *Store) FinishFullSync(namespaceID uint, generation int64, revision uint
 	}
 	defer func() { _ = tx.Rollback() }()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	if _, err = tx.Exec(`UPDATE catalog_meta SET active_generation=?, revision=?, last_full_sync_at=?, state='ready', last_error='', box_labels_initialized=1 WHERE namespace_id=?`, generation, revision, now, namespaceID); err != nil {
+	if _, err = tx.Exec(`UPDATE catalog_meta SET active_generation=?, revision=?, last_full_sync_at=?, last_successful_sync_at=?, state='ready', last_error='', box_labels_initialized=1 WHERE namespace_id=?`, generation, revision, now, now, namespaceID); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(`DELETE FROM catalog_products WHERE namespace_id=? AND generation<>?`, namespaceID, generation); err != nil {
@@ -483,12 +596,15 @@ func (s *Store) FinishFullSync(namespaceID uint, generation int64, revision uint
 	if _, err = tx.Exec(`DELETE FROM catalog_box_labels WHERE namespace_id=? AND generation<>?`, namespaceID, generation); err != nil {
 		return err
 	}
+	if _, err = tx.Exec(`DELETE FROM catalog_box_label_codes WHERE namespace_id=? AND generation<>?`, namespaceID, generation); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
 func (s *Store) ApplyChanges(namespaceID uint, changes []Change, revision uint64) error {
 	if len(changes) == 0 {
-		_, err := s.db.Exec(`UPDATE catalog_meta SET revision=?, state='ready', last_error='' WHERE namespace_id=?`, revision, namespaceID)
+		_, err := s.db.Exec(`UPDATE catalog_meta SET revision=?, last_successful_sync_at=?, state='ready', last_error='' WHERE namespace_id=?`, revision, time.Now().UTC().Format(time.RFC3339Nano), namespaceID)
 		return err
 	}
 	status, err := s.Status(namespaceID)
@@ -540,6 +656,10 @@ func (s *Store) ApplyChanges(namespaceID uint, changes []Change, revision uint64
 			}
 		case "box_label":
 			if change.Action == "delete" {
+				if _, err = tx.Exec(`DELETE FROM catalog_box_label_codes WHERE namespace_id=? AND generation=? AND box_label_id=?`, namespaceID, status.ActiveGeneration, change.EntityID); err != nil {
+					return err
+				}
+
 				if _, err = tx.Exec(`DELETE FROM catalog_box_label_skus WHERE namespace_id=? AND generation=? AND box_label_id=?`, namespaceID, status.ActiveGeneration, change.EntityID); err != nil {
 					return err
 				}
@@ -557,7 +677,7 @@ func (s *Store) ApplyChanges(namespaceID uint, changes []Change, revision uint64
 			}
 		}
 	}
-	if _, err = tx.Exec(`UPDATE catalog_meta SET revision=?, state='ready', last_error='' WHERE namespace_id=?`, revision, namespaceID); err != nil {
+	if _, err = tx.Exec(`UPDATE catalog_meta SET revision=?, last_successful_sync_at=?, state='ready', last_error='' WHERE namespace_id=?`, revision, time.Now().UTC().Format(time.RFC3339Nano), namespaceID); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -581,6 +701,30 @@ func upsertBoxLabelTx(tx *sql.Tx, namespaceID uint, generation int64, item BoxLa
 	for _, sku := range item.SKUItems {
 		if _, err = tx.Exec(`INSERT INTO catalog_box_label_skus(namespace_id,box_label_id,sku_id,product_id,sku_code,generation) VALUES(?,?,?,?,?,?) ON CONFLICT(namespace_id,box_label_id,sku_id,generation) DO UPDATE SET product_id=excluded.product_id,sku_code=excluded.sku_code`, namespaceID, item.ID, sku.SKUID, sku.ProductID, sku.SKUCode, generation); err != nil {
 			return err
+		}
+	}
+	if _, err = tx.Exec(`DELETE FROM catalog_box_label_codes WHERE namespace_id=? AND generation=? AND box_label_id=?`, namespaceID, generation, item.ID); err != nil {
+		return err
+	}
+	version := item.ContractVersion
+	if !item.DetailComplete {
+		version = 0
+	}
+	if _, err = tx.Exec(`UPDATE catalog_box_labels SET management_version=? WHERE namespace_id=? AND generation=? AND id=?`, version, namespaceID, generation, item.ID); err != nil {
+		return err
+	}
+	codes := map[string][]string{"box_label": append([]string{item.LabelCode, item.BoxUID, item.BoxNo}, item.LookupAliases...)}
+	for _, sku := range item.SKUItems {
+		codes["sku"] = append(codes["sku"], sku.SKUCode)
+		codes["product"] = append(codes["product"], sku.ProductCode)
+	}
+	for kind, values := range codes {
+		for _, code := range values {
+			if strings.TrimSpace(code) != "" {
+				if _, err = tx.Exec(`INSERT OR IGNORE INTO catalog_box_label_codes(namespace_id,generation,box_label_id,kind,code) VALUES(?,?,?,?,?)`, namespaceID, generation, item.ID, kind, strings.TrimSpace(code)); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
@@ -761,6 +905,11 @@ func (s *Store) SearchBoxLabels(namespaceID uint, filter BoxLabelFilter) ([]BoxL
 		filter.PageSize = 20
 	}
 	where, args := []string{"namespace_id=?", "generation=?"}, []any{namespaceID, status.ActiveGeneration}
+	if filter.SmartKeyword != "" {
+		clause, searchArgs := boxLabelSmartClause(filter.SmartKeyword, filter.SmartExact, filter.SmartKind)
+		where = append(where, clause)
+		args = append(args, searchArgs...)
+	}
 	if keyword := strings.TrimSpace(filter.Keyword); keyword != "" {
 		like := "%" + keyword + "%"
 		where = append(where, `(label_code LIKE ? COLLATE NOCASE OR box_uid LIKE ? COLLATE NOCASE OR box_no LIKE ? COLLATE NOCASE OR supplier_order_code LIKE ? COLLATE NOCASE OR EXISTS (SELECT 1 FROM catalog_box_label_skus s WHERE s.namespace_id=catalog_box_labels.namespace_id AND s.generation=catalog_box_labels.generation AND s.box_label_id=catalog_box_labels.id AND s.sku_code LIKE ? COLLATE NOCASE))`)
@@ -919,4 +1068,10 @@ func skuPrefixes(keyword, qrPrefix string) []string {
 		prefixes = append(prefixes, raw[len(qr):])
 	}
 	return prefixes
+}
+
+// A successful authenticated heartbeat confirms that this generation is still current.
+func (s *Store) confirmRevision(ns uint, revision uint64) error {
+	_, err := s.db.Exec(`UPDATE catalog_meta SET last_successful_sync_at=? WHERE namespace_id=? AND revision=? AND active_generation>0 AND state='ready'`, time.Now().UTC().Format(time.RFC3339Nano), ns, revision)
+	return err
 }

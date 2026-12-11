@@ -86,6 +86,7 @@ type Status struct {
 	Pending     int       `json:"pending"`
 	DeadLetters int       `json:"dead_letters"`
 	LastError   string    `json:"last_error,omitempty"`
+	Registered  []string  `json:"registered_devices"`
 }
 
 type pendingUnbind struct {
@@ -94,15 +95,17 @@ type pendingUnbind struct {
 }
 
 type Coordinator struct {
-	mu        sync.RWMutex
-	cfg       Config
-	center    Center
-	store     *Store
-	devices   map[string]Device
-	bindings  map[string]Binding
-	work      map[uint]WorkSession
-	pending   map[string]pendingUnbind
-	lastError string
+	mu         sync.RWMutex
+	inputMu    sync.Mutex
+	cfg        Config
+	center     Center
+	store      *Store
+	devices    map[string]Device
+	bindings   map[string]Binding
+	work       map[uint]WorkSession
+	pending    map[string]pendingUnbind
+	lastError  string
+	registered map[string]bool
 }
 
 func New(path string, center Center) (*Coordinator, error) {
@@ -181,6 +184,8 @@ func (c *Coordinator) UpdateDevices(items []Device) error {
 }
 
 func (c *Coordinator) Input(ctx context.Context, input Input) (InputResult, error) {
+	c.inputMu.Lock()
+	defer c.inputMu.Unlock()
 	input.CaptureID = strings.TrimSpace(input.CaptureID)
 	input.DeviceFingerprint = strings.TrimSpace(input.DeviceFingerprint)
 	input.Payload = normalizeScanPayload(input.Payload)
@@ -273,15 +278,15 @@ func (c *Coordinator) Input(ctx context.Context, input Input) (InputResult, erro
 		work, ok := c.work[binding.ID]
 		c.mu.RUnlock()
 		if !ok || (!work.ExpiresAt.IsZero() && !input.ScannedAt.Before(work.ExpiresAt)) {
-			result = InputResult{Outcome: "rejected", Message: "scanner work session is missing or expired", BindingID: binding.ID, UserID: binding.UserID}
-			break
+			work = WorkSession{}
 		}
-		eventID := uuid.NewString()
+		eventID := input.CaptureID
 		event := map[string]interface{}{"event_id": eventID, "binding_id": binding.ID, "device_fingerprint": input.DeviceFingerprint, "payload": input.Payload, "scanned_at": input.ScannedAt.UTC(), "work_session_id": work.ID, "operation_type_code": work.OperationTypeCode}
-		if err := c.store.enqueue(eventID, "scanner.scan", event); err != nil {
+		result = InputResult{Outcome: "queued", BindingID: binding.ID, UserID: binding.UserID, EventID: eventID}
+		if err := c.store.enqueueCapture(input.CaptureID, eventID, event, result); err != nil {
 			return InputResult{}, err
 		}
-		result = InputResult{Outcome: "queued", BindingID: binding.ID, UserID: binding.UserID, EventID: eventID}
+		return result, nil
 	}
 	if err := c.store.saveCapture(input.CaptureID, result); err != nil {
 		return InputResult{}, err
@@ -320,6 +325,8 @@ func (c *Coordinator) syncLoop(ctx context.Context) {
 }
 
 func (c *Coordinator) sync(ctx context.Context) {
+	c.inputMu.Lock()
+	defer c.inputMu.Unlock()
 	c.mu.RLock()
 	enabled := c.cfg.Enabled
 	c.mu.RUnlock()
@@ -375,6 +382,19 @@ func (c *Coordinator) dispatch(ctx context.Context) {
 	for _, item := range items {
 		permanent, sendErr := c.center.DispatchScanner(ctx, item.EventType, item.Payload)
 		if sendErr == nil {
+			if item.EventType == "scanner.device_sync" {
+				var snapshot struct {
+					Devices []Device `json:"devices"`
+				}
+				if json.Unmarshal(item.Payload, &snapshot) == nil {
+					c.mu.Lock()
+					c.registered = map[string]bool{}
+					for _, device := range snapshot.Devices {
+						c.registered[device.Fingerprint] = true
+					}
+					c.mu.Unlock()
+				}
+			}
 			_ = c.store.delivered(item.ID)
 			continue
 		}
@@ -403,6 +423,9 @@ func (c *Coordinator) Status() Status {
 	if c.cfg.Enabled {
 		status.Health = "healthy"
 	}
+	for fingerprint := range c.registered {
+		status.Registered = append(status.Registered, fingerprint)
+	}
 	for _, value := range c.devices {
 		status.Devices = append(status.Devices, value)
 	}
@@ -420,3 +443,8 @@ func (c *Coordinator) Status() Status {
 	}
 	return status
 }
+
+func (c *Coordinator) CaptureResult(id string) (InputResult, bool, error) {
+	return c.store.captureResult(id)
+}
+func (c *Coordinator) RetryEvent(id string) error { return c.store.RetryEvent(id) }

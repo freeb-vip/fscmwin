@@ -1,9 +1,9 @@
-﻿{
-    "edge_version":  "1.2.7",
-    "edge_commit":  "eac5ee3092572971034f58576a312086c26c993b",
-    "edge_api_version":  "edge.proxy.v1",
-    "runtime_kind":  "independent_proxy",
-    "binary":  "fscm-edge.exe",
-    "sha256":  "caa81a7f288fd9f7c5f9442aa20d40e9809bac75d6ab0eb3d6eb847371650a55",
-    "built_at":  "2026-08-18T16:16:28.5836238Z"
+{
+  "edge_version": "1.2.8",
+  "edge_commit": "05ed492ac066fed2f712faf13f956ee28237da82-working",
+  "edge_api_version": "edge.proxy.v1",
+  "runtime_kind": "independent_proxy",
+  "binary": "fscm-edge.exe",
+  "sha256": "0a7176d8208329fd5d7d65b2de7393985d51f9e882ab29f5dcd2e884ff15891f",
+  "built_at": "2026-11-17T00:07:27.5735836+00:00"
 }

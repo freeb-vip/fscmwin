@@ -240,7 +240,7 @@ func runEdge(parentContext context.Context, configPath string) error {
 	// Catalog GETs may be served from the active local generation. Other /api/*
 	// requests remain transparent center proxy requests.
 	router.POST("/edge/print-jobs/direct", func(c *gin.Context) {
-		createDirectPrintJob(c, printer, availability, reg.AuthorizeMobilePrint)
+		createDirectPrintJob(c, printer, availability, reg.AuthorizeMobilePrint, catalogManager)
 	})
 	router.GET("/api/products", func(c *gin.Context) {
 		serveCatalogProducts(c, catalogManager, proxyHandler)
@@ -300,6 +300,25 @@ func runEdge(parentContext context.Context, configPath string) error {
 			return
 		}
 		c.JSON(http.StatusOK, result)
+	})
+	admin.GET("/scanners/results/:id", func(c *gin.Context) {
+		result, found, err := scannerRuntime.CaptureResult(c.Param("id"))
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"code": "SCANNER_RESULT_FAILED"})
+			return
+		}
+		if !found {
+			c.JSON(http.StatusNotFound, gin.H{"code": "SCANNER_RESULT_NOT_FOUND"})
+			return
+		}
+		c.JSON(http.StatusOK, result)
+	})
+	admin.POST("/scanners/events/:id/retry", func(c *gin.Context) {
+		if err := scannerRuntime.RetryEvent(c.Param("id")); err != nil {
+			c.JSON(http.StatusConflict, gin.H{"code": "SCANNER_RETRY_REJECTED", "message": err.Error()})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"outcome": "queued"})
 	})
 	admin.GET("/scanners/status", func(c *gin.Context) { c.JSON(http.StatusOK, scannerRuntime.Status()) })
 	admin.GET("/capabilities", func(c *gin.Context) {
@@ -669,7 +688,7 @@ func startServiceAdvertisement(ctx context.Context, cfg *config.Config) {
 }
 
 func readBoxLabelFilter(c *gin.Context) (catalog.BoxLabelFilter, bool) {
-	filter := catalog.BoxLabelFilter{Keyword: strings.TrimSpace(c.Query("keyword")), ConsolidationOrderCode: strings.TrimSpace(c.Query("consolidation_order_code")), StatusGroup: strings.TrimSpace(c.Query("status_group")), ReceivingStatus: strings.TrimSpace(c.Query("receiving_status"))}
+	filter := catalog.BoxLabelFilter{SearchMode: strings.TrimSpace(c.Query("search_mode")), Keyword: strings.TrimSpace(c.Query("keyword")), ConsolidationOrderCode: strings.TrimSpace(c.Query("consolidation_order_code")), StatusGroup: strings.TrimSpace(c.Query("status_group")), ReceivingStatus: strings.TrimSpace(c.Query("receiving_status"))}
 	filter.Page, _ = strconv.Atoi(c.DefaultQuery("page", "1"))
 	filter.PageSize, _ = strconv.Atoi(c.DefaultQuery("page_size", "20"))
 	if filter.Page < 1 {
@@ -1359,14 +1378,32 @@ func serveCatalogBoxLabels(c *gin.Context, catalogManager *catalog.Manager, prox
 		proxyHandler.ServeHTTP(c.Writer, c.Request)
 		return
 	}
-	items, total, err := catalogManager.SearchBoxLabels(filter)
+	if filter.SearchMode != "" && filter.SearchMode != "smart" {
+		c.JSON(http.StatusBadRequest, gin.H{"code": 400, "msg": "unsupported search_mode"})
+		return
+	}
+	if filter.SearchMode == "smart" {
+		if e := catalogManager.ValidateBoxLabelManagement(); e != nil {
+			c.JSON(http.StatusConflict, gin.H{"code": 409, "msg": e.Error()})
+			return
+		}
+	}
+	var info *catalog.BoxLabelSearchInfo
+	var items []catalog.BoxLabel
+	var total int64
+	if filter.SearchMode == "smart" {
+		items, total, info, err = catalogManager.SmartBoxLabels(filter)
+	} else {
+		items, total, err = catalogManager.SearchBoxLabels(filter)
+	}
 	if err != nil {
 		proxyHandler.ServeHTTP(c.Writer, c.Request)
 		return
 	}
+	c.Header("X-FSCM-Catalog-Synced-At", status.LastSuccessfulSyncAt.UTC().Format(time.RFC3339))
 	c.Header("X-FSCM-Cache", "CATALOG-HIT")
 	c.Header("X-FSCM-Served-By", "edge-catalog")
-	c.JSON(http.StatusOK, gin.H{"code": 0, "data": gin.H{"data": items, "total": total, "page": filter.Page, "page_size": filter.PageSize}, "msg": "ok"})
+	c.JSON(http.StatusOK, gin.H{"code": 0, "data": gin.H{"data": items, "total": total, "page": filter.Page, "page_size": filter.PageSize, "search": info, "contract_version": 2}, "msg": "ok"})
 }
 
 func serveCatalogBoxLabel(c *gin.Context, catalogManager *catalog.Manager, proxyHandler *edgeproxy.Handler) {
@@ -1388,6 +1425,7 @@ func serveCatalogBoxLabel(c *gin.Context, catalogManager *catalog.Manager, proxy
 		c.JSON(http.StatusNotFound, gin.H{"code": http.StatusNotFound, "data": nil, "msg": "box label not found"})
 		return
 	}
+	c.Header("X-FSCM-Catalog-Synced-At", status.LastSuccessfulSyncAt.UTC().Format(time.RFC3339))
 	c.Header("X-FSCM-Cache", "CATALOG-HIT")
 	c.Header("X-FSCM-Served-By", "edge-catalog")
 	c.JSON(http.StatusOK, gin.H{"code": 0, "data": item, "msg": "ok"})
@@ -1407,6 +1445,7 @@ func serveCatalogBoxLabelResolve(c *gin.Context, catalogManager *catalog.Manager
 		c.JSON(http.StatusNotFound, gin.H{"code": http.StatusNotFound, "data": nil, "msg": "箱唛不存在"})
 		return
 	}
+	c.Header("X-FSCM-Catalog-Synced-At", status.LastSuccessfulSyncAt.UTC().Format(time.RFC3339))
 	c.Header("X-FSCM-Cache", "CATALOG-HIT")
 	c.Header("X-FSCM-Served-By", "edge-catalog")
 	c.JSON(http.StatusOK, gin.H{"code": 0, "data": buildBoxLabelResolvePayload(item), "msg": "ok"})
@@ -1506,6 +1545,14 @@ func isCompatibleCatalogSearch(c *gin.Context, sku bool) bool {
 }
 
 func catalogRequestAuthorized(c *gin.Context, catalogManager *catalog.Manager, _ *edgeproxy.Handler) bool {
+	if c.GetHeader("X-FSCM-Offline-Lease") != "" {
+		if c.Request.Method != http.MethodGet || catalogManager.AuthorizeDeviceLease(c.Request, nil, "edge.cache.read") != nil {
+			c.AbortWithStatusJSON(403, gin.H{"code": 403, "data": nil, "msg": "离线目录授权无效或已过期"})
+			return false
+		}
+		return true
+	}
+
 	if err := catalogManager.AuthorizeTicket(c.GetHeader("X-Edge-Ticket")); err == nil {
 		return true
 	}

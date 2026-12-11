@@ -252,8 +252,8 @@ func (c *Client) request(ctx context.Context, method, path string, payload, outp
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer "+c.cfg.APIToken)
 	request.Header.Set("X-API-Token", c.cfg.APIToken)
+	request.Header.Set("X-FSCM-Edge-Node-ID", c.cfg.NodeID)
 	if c.cfg.NamespaceID > 0 {
-		request.Header.Set("X-FSCM-Edge-Node-ID", c.cfg.NodeID)
 		request.Header.Set("X-Namespace-ID", strconv.FormatUint(uint64(c.cfg.NamespaceID), 10))
 	}
 	response, err := c.client.Do(request)
@@ -451,12 +451,64 @@ func (c *Client) DispatchScanner(ctx context.Context, eventType string, payload 
 		wrapped, _ := json.Marshal(map[string]interface{}{"events": []json.RawMessage{payload}})
 		payload = wrapped
 	}
-	err := c.request(ctx, http.MethodPost, path, payload, nil)
+	var response struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			Accepted []string `json:"accepted_event_ids"`
+			Items    []struct {
+				EventID  string `json:"event_id"`
+				Outcome  string `json:"outcome"`
+				Message  string `json:"message"`
+				RecordID uint   `json:"record_id"`
+			} `json:"items"`
+		} `json:"data"`
+	}
+	err := c.request(ctx, http.MethodPost, path, payload, &response)
+	if err == nil && response.Code != 0 {
+		return false, fmt.Errorf("scanner center: %d %s", response.Code, response.Msg)
+	}
+	if err == nil && eventType == "scanner.scan" {
+		var batch struct {
+			Events []struct {
+				EventID string `json:"event_id"`
+			} `json:"events"`
+		}
+		if decodeErr := json.Unmarshal(payload, &batch); decodeErr != nil {
+			return true, decodeErr
+		}
+		if len(batch.Events) != 1 {
+			return true, fmt.Errorf("invalid scanner upload batch")
+		}
+		id := batch.Events[0].EventID
+		acknowledged := false
+		for _, accepted := range response.Data.Accepted {
+			if accepted == id {
+				acknowledged = true
+			}
+		}
+		if !acknowledged {
+			return false, fmt.Errorf("center did not acknowledge scanner event %s", id)
+		}
+		for _, item := range response.Data.Items {
+			if item.EventID != id {
+				continue
+			}
+			if item.RecordID > 0 {
+				return false, nil
+			}
+			if item.Outcome == "unrecognized" {
+				return true, fmt.Errorf("unrecognized scan: %s", item.Message)
+			}
+			return false, fmt.Errorf("scanner event %s blocked: %s %s", id, item.Outcome, item.Message)
+		}
+		return false, fmt.Errorf("center omitted scanner event result %s", id)
+	}
 	if err == nil {
 		return false, nil
 	}
 	var responseErr *ResponseError
-	if errors.As(err, &responseErr) && responseErr.StatusCode >= 400 && responseErr.StatusCode < 500 && responseErr.StatusCode != http.StatusTooManyRequests {
+	if errors.As(err, &responseErr) && responseErr.StatusCode >= 400 && responseErr.StatusCode < 500 && responseErr.StatusCode != http.StatusTooManyRequests && responseErr.StatusCode != http.StatusUnauthorized && responseErr.StatusCode != http.StatusForbidden {
 		return true, err
 	}
 	return false, err
