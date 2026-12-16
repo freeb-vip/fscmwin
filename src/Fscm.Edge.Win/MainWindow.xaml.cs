@@ -189,6 +189,34 @@ public partial class MainWindow : Window
         Close();
     }
 
+    private void OnConnectLocalGptClick(object sender, RoutedEventArgs e)
+    {
+        // The browser owns the signed-in user and workspace. Never pass an Edge service credential.
+        const string Portal = "https://fscm.freeb.vip/user-center?tab=api-tokens&connect=codex";
+        try
+        {
+            string tool = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Programs",
+                "FSCM-GPT",
+                "FSCM-GPT.exe"
+            );
+            using var process = Process.Start(
+                new ProcessStartInfo(File.Exists(tool) ? tool : Portal) { UseShellExecute = true }
+            );
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        {
+            MessageBox.Show(
+                this,
+                "无法打开默认浏览器。请登录 FSCM 网页，在个人中心的访问凭据中点击“连接本机 GPT”。",
+                "连接本机 GPT",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information
+            );
+        }
+    }
+
     private void OnWindowClosing(object? sender, CancelEventArgs e)
     {
         if (!_allowExit)

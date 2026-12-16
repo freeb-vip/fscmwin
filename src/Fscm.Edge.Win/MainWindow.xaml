@@ -249,6 +249,12 @@
               Text="查看边缘节点最关键的运行状态。" />
           </StackPanel>
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+            <Button
+              Margin="0,0,12,0"
+              VerticalAlignment="Center"
+              Click="OnConnectLocalGptClick"
+              Content="连接本机 GPT"
+              ToolTip="安装连接工具、授权、检查或断开 Codex 连接" />
             <Border
               x:Name="HeaderStatusPill"
               MinWidth="210"
