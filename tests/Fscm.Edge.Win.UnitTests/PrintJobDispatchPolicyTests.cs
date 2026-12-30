@@ -12,6 +12,29 @@ namespace Fscm.Edge.Win.UnitTests;
 public sealed class PrintJobDispatchPolicyTests
 {
     [Theory]
+    [InlineData("mobile-app", "failed", false, true)]
+    [InlineData("web", "failed", true, false)]
+    [InlineData("center", "failed", false, false)]
+    [InlineData("lan", "interrupted", true, false)]
+    [InlineData("lan", "completed", true, false)]
+    public void OnlyUndispatchedLocalFailuresCanRetry(string source, string status, bool started, bool expected)
+    {
+        var job = new EdgePrintJob { Source = source, Status = status, StartedAt = started ? DateTimeOffset.UtcNow : null };
+        Assert.Equal(expected, PrintJobDispatchPolicy.CanRetry(job));
+    }
+
+    [Theory]
+    [InlineData("center", "中心转发")]
+    [InlineData("mobile-app", "本地直连")]
+    [InlineData("web", "本地直连")]
+    [InlineData("other", "other")]
+    public void ShowsPrintRoute(string source, string expected)
+    {
+        Assert.Equal(expected, new EdgePrintJob { Source = source }.RouteName);
+    }
+
+    [Theory]
+    [InlineData("custom_label", true)]
     [InlineData("manual_text", true)]
     [InlineData("MANUAL_TEXT", true)]
     [InlineData("batch_content", true)]

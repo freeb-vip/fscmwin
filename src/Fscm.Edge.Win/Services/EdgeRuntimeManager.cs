@@ -32,6 +32,10 @@ public sealed class EdgeRuntimeManager : IDisposable
         PropertyNameCaseInsensitive = true,
     };
 
+    private readonly HttpClient _healthClient = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
+    {
+        Timeout = TimeSpan.FromSeconds(3),
+    };
     private readonly HttpClient _httpClient = new() { Timeout = TimeSpan.FromSeconds(3) };
     private readonly HttpClient _batchHttpClient = new() { Timeout = TimeSpan.FromSeconds(15) };
     private readonly HttpClient _storageHttpClient = new() { Timeout = TimeSpan.FromSeconds(60) };
@@ -145,17 +149,19 @@ public sealed class EdgeRuntimeManager : IDisposable
     public async Task<EdgeRuntimeStatus> GetStatusAsync()
     {
         var port = ReadConfiguredPort();
-        var healthy = await CheckHealthAsync(port).ConfigureAwait(false);
+        var registration = await ReadLocalHealthAsync(port).ConfigureAwait(false);
+        bool healthy = registration is not null;
         int? windowsServiceState = GetWindowsServiceState();
         bool ownedProcessRunning = _process is { HasExited: false };
         bool serviceRunning = windowsServiceState is 2 or 4;
-        string message = BuildRuntimeStatusMessage(port, healthy, serviceRunning, windowsServiceState);
+        string message = BuildRuntimeStatusMessage(port, healthy, serviceRunning || ownedProcessRunning, windowsServiceState);
         return new EdgeRuntimeStatus
         {
             BinaryExists = File.Exists(BinaryPath),
             ConfigExists = File.Exists(ConfigPath),
             IsRunning = ownedProcessRunning || serviceRunning || healthy,
             IsHealthy = healthy,
+            Registration = registration,
             Port = port,
             ProcessId = ownedProcessRunning ? _process!.Id : GetWindowsServiceProcessId(),
             Message = message,
@@ -169,13 +175,18 @@ public sealed class EdgeRuntimeManager : IDisposable
             return "Edge service is healthy.";
         }
 
+        if (serviceRunning)
+        {
+            return $"本地服务进程已启动，但 127.0.0.1:{port} 未返回有效的 Edge 健康状态。请检查端口和服务日志。";
+        }
+
         string recentError = ReadLastLogMessage(StderrLogPath);
         if (!string.IsNullOrWhiteSpace(recentError))
         {
             return $"后端启动失败：{recentError}";
         }
 
-        if (!serviceRunning && !IsPortAvailable(port))
+        if (!IsPortAvailable(port))
         {
             return $"端口 {port} 已被其他程序占用，FSCM Edge 无法启动。";
         }
@@ -185,9 +196,7 @@ public sealed class EdgeRuntimeManager : IDisposable
             return $"FSCM Edge 后台服务已停止。请检查 {StderrLogPath}。";
         }
 
-        return serviceRunning
-            ? $"FSCM Edge 后台服务正在启动，但端口 {port} 尚未通过健康检查。"
-            : "FSCM Edge 后台服务未运行。";
+        return "FSCM Edge 后台服务未运行。";
     }
 
     private static string ReadLastLogMessage(string path)
@@ -301,17 +310,7 @@ public sealed class EdgeRuntimeManager : IDisposable
         _process.BeginOutputReadLine();
         _process.BeginErrorReadLine();
 
-        for (var attempt = 0; attempt < 30; attempt++)
-        {
-            if (await CheckHealthAsync(port).ConfigureAwait(false))
-            {
-                break;
-            }
-
-            await Task.Delay(500).ConfigureAwait(false);
-        }
-
-        return await GetStatusAsync().ConfigureAwait(false);
+        return await WaitForHealthAsync(expectedHealthy: true).ConfigureAwait(false);
     }
 
     public async Task<EdgeRuntimeStatus> StopAsync()
@@ -580,7 +579,9 @@ public sealed class EdgeRuntimeManager : IDisposable
                 {
                     CenterUrl = baseUrl,
                     IsConfigured = true,
-                    Message = $"Remote center rejected the API token: {(int)response.StatusCode} {response.ReasonPhrase}.",
+                    Message = response.StatusCode == HttpStatusCode.Unauthorized
+                        ? "中心认证失败（401）。请在个人中心 → 访问凭据 → 程序凭据管理检查或重新创建 API Token，再更新本机配置。"
+                        : "中心拒绝访问（403）。请检查账号和工作空间权限。",
                 };
             }
 
@@ -686,58 +687,34 @@ public sealed class EdgeRuntimeManager : IDisposable
         return payload;
     }
 
-    // The edge process owns registration and heartbeat. The desktop app only
-    // observes that state so it cannot overwrite the published LAN address.
-    public async Task<EdgeCenterRegistrationResult> GetRuntimeRegistrationAsync()
+    // A valid local response proves readiness even if center registration is still pending.
+    internal static EdgeCenterRegistrationResult? ParseLocalHealth(JsonElement root)
     {
-        try
+        if (root.ValueKind != JsonValueKind.Object
+            || !root.TryGetProperty("status", out var status) || status.GetString() != "ok"
+            || !root.TryGetProperty("mode", out var mode) || mode.GetString() != "proxy")
         {
-            using var response = await _httpClient.GetAsync(LocalEndpoint("/edge/health")).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
-            {
-                return new EdgeCenterRegistrationResult
-                {
-                    Attempted = false,
-                    Message = "The local edge service is not ready.",
-                };
-            }
-
-            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
-            var registration = document.RootElement.TryGetProperty("registration", out var value) ? value : default;
-            var registered = registration.ValueKind == JsonValueKind.Object
-                && registration.TryGetProperty("registered", out var registeredValue)
-                && registeredValue.ValueKind == JsonValueKind.True;
-            // Older edge binaries did not set registered=true after a successful
-            // heartbeat. A non-default success timestamp is equivalent evidence.
-            var hasRecentSuccess = registration.ValueKind == JsonValueKind.Object
-                && registration.TryGetProperty("last_success_at", out var successValue)
-                && successValue.ValueKind == JsonValueKind.String
-                && DateTimeOffset.TryParse(successValue.GetString(), out _);
-            registered |= hasRecentSuccess;
-            var lastError = registration.ValueKind == JsonValueKind.Object
-                && registration.TryGetProperty("last_error", out var errorValue)
-                ? errorValue.GetString()
-                : null;
-
-            return new EdgeCenterRegistrationResult
-            {
-                Attempted = true,
-                Succeeded = registered,
-                Message = registered
-                    ? "Registered with remote center by the local edge service."
-                    : string.IsNullOrWhiteSpace(lastError)
-                        ? "Waiting for the local edge service to register with the remote center."
-                        : $"Local edge registration failed: {lastError}",
-            };
+            return null;
         }
-        catch (Exception ex)
+
+        var registration = root.TryGetProperty("registration", out var value) ? value : default;
+        bool hasStatus = registration.ValueKind == JsonValueKind.Object;
+        bool registered = hasStatus && registration.TryGetProperty("registered", out var flag)
+            && flag.ValueKind == JsonValueKind.True;
+        // Older binaries report successful heartbeats only via last_success_at.
+        registered |= hasStatus && registration.TryGetProperty("last_success_at", out var success)
+            && success.ValueKind == JsonValueKind.String && success.TryGetDateTimeOffset(out var timestamp)
+            && timestamp > DateTimeOffset.MinValue;
+        string? error = hasStatus && registration.TryGetProperty("last_error", out var lastError)
+            && lastError.ValueKind == JsonValueKind.String ? lastError.GetString() : null;
+        bool failed = !string.IsNullOrWhiteSpace(error);
+        return new EdgeCenterRegistrationResult
         {
-            return new EdgeCenterRegistrationResult
-            {
-                Attempted = false,
-                Message = $"Unable to read local edge registration status: {ex.Message}",
-            };
-        }
+            Attempted = failed || registered,
+            Succeeded = !failed && registered,
+            Message = failed ? $"本地服务注册或心跳失败：{error}"
+                : registered ? "本地服务已在中心注册。" : "等待本地服务向中心注册。",
+        };
     }
 
     public async Task<bool> SyncPrintInventoryAsync(IEnumerable<string> printers)
@@ -2362,18 +2339,17 @@ edge:
 
     private async Task<EdgeRuntimeStatus> WaitForHealthAsync(bool expectedHealthy)
     {
-        for (int attempt = 0; attempt < 30; attempt++)
+        var timer = Stopwatch.StartNew();
+        while (true)
         {
             EdgeRuntimeStatus status = await GetStatusAsync().ConfigureAwait(false);
-            if (status.IsHealthy == expectedHealthy)
+            if (status.IsHealthy == expectedHealthy || timer.Elapsed >= TimeSpan.FromSeconds(15))
             {
                 return status;
             }
 
             await Task.Delay(500).ConfigureAwait(false);
         }
-
-        return await GetStatusAsync().ConfigureAwait(false);
     }
 
     public async Task<WorkStatisticsResult> GetWorkStatisticsAsync(CancellationToken ct = default)
@@ -2554,16 +2530,25 @@ edge:
         return request;
     }
 
-    private async Task<bool> CheckHealthAsync(int port)
+    private async Task<bool> CheckHealthAsync(int port) =>
+        await ReadLocalHealthAsync(port).ConfigureAwait(false) is not null;
+
+    private async Task<EdgeCenterRegistrationResult?> ReadLocalHealthAsync(int port)
     {
         try
         {
-            using var response = await _httpClient.GetAsync($"http://127.0.0.1:{port}/edge/health").ConfigureAwait(false);
-            return response.StatusCode == HttpStatusCode.OK;
+            using var response = await _healthClient.GetAsync($"http://127.0.0.1:{port}/edge/health?brief=1").ConfigureAwait(false);
+            if (response.StatusCode != HttpStatusCode.OK)
+            {
+                return null;
+            }
+
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync().ConfigureAwait(false));
+            return ParseLocalHealth(document.RootElement);
         }
-        catch
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
         {
-            return false;
+            return null;
         }
     }
 
@@ -2594,6 +2579,7 @@ edge:
 
     public void Dispose()
     {
+        _healthClient.Dispose();
         _httpClient.Dispose();
         _batchHttpClient.Dispose();
         _storageHttpClient.Dispose();

@@ -80,6 +80,12 @@ func (a *printerAvailability) Has(printer string) bool {
 	return ok
 }
 
+func (a *printerAvailability) CanPrint() bool {
+	a.RLock()
+	defer a.RUnlock()
+	return a.ready && len(a.printers) > 0
+}
+
 func (a *printerAvailability) Ready() bool {
 	a.RLock()
 	defer a.RUnlock()
@@ -205,15 +211,15 @@ func runEdge(parentContext context.Context, configPath string) error {
 	})
 	router := gin.Default()
 	router.Use(cors())
-	router.GET("/edge/health", func(c *gin.Context) {
+	router.GET("/edge/health", healthHandler(reg, func(c *gin.Context) {
 		catalogStatus, _ := catalogManager.Status()
 		completionStatus, _ := printer.RemoteCompletionStatus()
 		nasStatus := storageRuntime.Status(c.Request.Context())
 		c.JSON(http.StatusOK, gin.H{"status": "ok", "mode": "proxy", "backend_version": version.Version, "backend_commit": version.Commit, "edge_api_version": version.APIVersion, "center": proxyHandler.CenterStatus(), "cache": responseCache.Status(), "catalog": catalogStatus, "catalog_media_cache": mediaCache.Status(), "catalog_ticket_key_ready": catalogManager.TicketKeyReady(), "registration": reg.Status(), "remote_print_completions": completionStatus, "scanner": scannerRuntime.Status(), "nas_storage": nasStatus, "optional_components": gin.H{"nas_storage": nasStatus}})
-	})
+	}))
 	router.GET("/edge/probe", func(c *gin.Context) {
-		catalogStatus, _ := catalogManager.Status()
-		c.JSON(http.StatusOK, gin.H{"ok": true, "node_id": cfg.NodeID, "node_name": cfg.NodeName, "lan_base_url": cfg.LANBaseURL, "capabilities": catalogCapabilities(catalogStatus), "catalog": catalogStatus, "catalog_ticket_key_ready": catalogManager.TicketKeyReady(), "direct_print_available": true, "cache_mode": cfg.Cache.Mode})
+		catalogStatus := catalogManager.ProbeStatus()
+		c.JSON(http.StatusOK, gin.H{"ok": true, "node_id": cfg.NodeID, "node_name": cfg.NodeName, "lan_base_url": cfg.LANBaseURL, "capabilities": catalogCapabilities(catalogStatus), "catalog": catalogStatus, "catalog_ticket_key_ready": catalogManager.TicketKeyReady(), "direct_print_available": availability.CanPrint(), "cache_mode": cfg.Cache.Mode})
 	})
 	router.GET("/edge/label-print", serveLabelPrintPage)
 	router.GET("/edge/web/label-templates", func(c *gin.Context) {
@@ -505,6 +511,7 @@ func runEdge(parentContext context.Context, configPath string) error {
 			c.JSON(http.StatusInternalServerError, gin.H{"code": "PRINT_TEMPLATE_SAVE_FAILED"})
 			return
 		}
+		go reg.SyncNow(context.Background())
 		c.JSON(http.StatusOK, gin.H{"template": template})
 	})
 	admin.PUT("/print-templates/:id", func(c *gin.Context) {
@@ -518,6 +525,7 @@ func runEdge(parentContext context.Context, configPath string) error {
 			c.JSON(http.StatusInternalServerError, gin.H{"code": "PRINT_TEMPLATE_SAVE_FAILED"})
 			return
 		}
+		go reg.SyncNow(context.Background())
 		c.JSON(http.StatusOK, gin.H{"template": template})
 	})
 	admin.DELETE("/print-templates/:id", func(c *gin.Context) {
@@ -525,6 +533,7 @@ func runEdge(parentContext context.Context, configPath string) error {
 			c.JSON(http.StatusInternalServerError, gin.H{"code": "PRINT_TEMPLATE_DELETE_FAILED"})
 			return
 		}
+		go reg.SyncNow(context.Background())
 		c.Status(http.StatusNoContent)
 	})
 	router.GET("/edge/print-jobs", func(c *gin.Context) {
@@ -606,6 +615,10 @@ func runEdge(parentContext context.Context, configPath string) error {
 			return
 		}
 		job, ok, err := printer.SetStatusWithError(c.Param("id"), payload.Status, payload.Error)
+		if errors.Is(err, printing.ErrAlreadyPrinting) {
+			c.JSON(http.StatusConflict, gin.H{"code": "JOB_ALREADY_PRINTING"})
+			return
+		}
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"code": "PRINT_JOB_PERSIST_FAILED"})
 			return
@@ -639,6 +652,21 @@ func runEdge(parentContext context.Context, configPath string) error {
 		return err
 	}
 	return nil
+}
+
+// Startup only needs the HTTP listener and in-memory registration state.
+// Keep SQLite, scanner and Windows SMB diagnostics off the startup path.
+func healthHandler(reg *registry.Client, diagnostics gin.HandlerFunc) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Query("brief") == "1" {
+			c.JSON(http.StatusOK, gin.H{
+				"status": "ok", "mode": "proxy", "backend_version": version.Version,
+				"edge_api_version": version.APIVersion, "registration": reg.Status(),
+			})
+			return
+		}
+		diagnostics(c)
+	}
 }
 
 func cleanupNASSystemObjects(configPath string) error {
@@ -829,7 +857,7 @@ func validateLabelDisplayText(req printing.Request, template printing.Template) 
 
 func isTextLabelKind(kind string) bool {
 	kind = strings.ToLower(strings.TrimSpace(kind))
-	return kind == "manual_text" || kind == "batch_content"
+	return kind == "manual_text" || kind == "batch_content" || kind == "custom_label"
 }
 
 func validateManufacturerBoxMarkRequest(req printing.Request, templates []printing.Template, availability *printerAvailability) string {
@@ -899,7 +927,9 @@ func printInventory(templates []printing.Template, defaultPrinter string, availa
 		printerSet[name] = true
 		printers = append(printers, map[string]interface{}{"name": name, "is_default": name == strings.TrimSpace(defaultPrinter), "status": "ready"})
 	}
-	addPrinter(defaultPrinter)
+	if availability.Has(defaultPrinter) {
+		addPrinter(defaultPrinter)
+	}
 	ordered := orderPrintTemplates(templates)
 	result := make([]map[string]interface{}, 0, len(ordered))
 	for _, template := range ordered {
@@ -1128,7 +1158,7 @@ func centerLocalPrintStatus(status string) string {
 }
 
 func claimRemotePrintJob(ctx context.Context, reg *registry.Client, printer *printing.Service, availability *printerAvailability) (bool, error) {
-	if !availability.Ready() {
+	if !availability.CanPrint() {
 		return false, nil
 	}
 	if !printer.BeginRemoteClaim() {
@@ -1144,20 +1174,44 @@ func claimRemotePrintJob(ctx context.Context, reg *registry.Client, printer *pri
 		return false, err
 	}
 	var payload struct {
-		Kind      string             `json:"kind"`
-		SKUID     uint               `json:"sku_id"`
-		SKUCode   string             `json:"sku_code"`
-		QRPayload string             `json:"qr_payload"`
-		Text      string             `json:"text"`
-		Items     []printing.BoxMark `json:"items"`
+		Kind            string             `json:"kind"`
+		Type            string             `json:"type"`
+		LabelContent    string             `json:"label_content"`
+		TemplateVersion string             `json:"template_version"`
+		SKUID           uint               `json:"sku_id"`
+		SKUCode         string             `json:"sku_code"`
+		QRPayload       string             `json:"qr_payload"`
+		Text            string             `json:"text"`
+		Items           []printing.BoxMark `json:"items"`
 	}
-	if err := json.Unmarshal(claim.PayloadSnapshot, &payload); err != nil || !validClaimPayload(payload.Kind, payload.SKUCode, payload.Text, payload.Items) {
+	if err := json.Unmarshal(claim.PayloadSnapshot, &payload); err != nil {
+		return enqueueClaimFailure(printer, claim, "INVALID_PRINT_JOB_PAYLOAD", "invalid print job payload")
+	}
+	// Batch snapshots also carry type=custom_label. Their explicit kind wins.
+	if payload.Kind == "" && first(payload.Type, claim.JobType) == "custom_label" {
+		payload.Kind = "custom_label"
+	}
+	if payload.Kind == "custom_label" {
+		payload.Text = first(payload.LabelContent, payload.Text)
+	}
+	if !validClaimPayload(payload.Kind, payload.SKUCode, payload.Text, payload.Items) {
 		return enqueueClaimFailure(printer, claim, "INVALID_PRINT_JOB_PAYLOAD", "invalid print job payload")
 	}
 	localID := fmt.Sprintf("center-job-%d", claim.ID)
 	request := printing.Request{JobID: localID, IdempotencyKey: localID, Source: "center", Printer: claim.PrinterName, Template: claim.TemplateCode, TemplateID: claim.TemplateCode, Kind: payload.Kind, Text: payload.Text, QRCodeContent: first(payload.QRPayload, payload.Text), PayloadSnapshot: append(json.RawMessage(nil), claim.PayloadSnapshot...), Copies: claim.Copies, BoxMarks: payload.Items, RemoteBatchID: claim.BatchID, RemoteSequenceNo: claim.SequenceNo, RemoteJobType: claim.JobType, RemoteAttemptCount: claim.AttemptCount}
 	request.TemplateID = printer.ResolveTemplateID(request.TemplateID)
-	if payload.Kind == "manual_text" {
+	if payload.Kind == "custom_label" {
+		// Older centers send bare text. Only apply the exact matching template's prefix.
+		if template, ok := findPrintTemplate(printer.Templates(), request.TemplateID); ok && payload.TemplateVersion != "" {
+			if templateVersion(template) != payload.TemplateVersion {
+				return enqueueClaimFailure(printer, claim, "LABEL_TEMPLATE_CHANGED", "label template changed")
+			}
+			if request.QRCodeContent == request.Text {
+				request.QRCodeContent = template.LabelQRPrefix + request.Text
+			}
+		}
+		request.Items = []printing.Item{{SKUCode: request.Text, QRCodeContent: request.QRCodeContent, Quantity: claim.Copies}}
+	} else if payload.Kind == "manual_text" {
 		// Keep one item for older Windows workers that predate the manual_text
 		// dispatcher. New workers render Text directly; older workers print this QR item.
 		request.Items = []printing.Item{{SKUCode: payload.Text, QRCodeContent: payload.Text, Quantity: claim.Copies}}
@@ -1199,7 +1253,7 @@ func enqueueClaimFailure(printer *printing.Service, claim *registry.ClaimedPrint
 
 func validClaimPayload(kind, skuCode, text string, items []printing.BoxMark) bool {
 	switch kind {
-	case "manual_text", "batch_content":
+	case "manual_text", "batch_content", "custom_label":
 		return strings.TrimSpace(text) != ""
 	case "manufacturer_box_mark":
 		return len(items) > 0

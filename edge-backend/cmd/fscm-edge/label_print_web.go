@@ -32,7 +32,26 @@ const template=document.querySelector('#template'),prefix=document.querySelector
 function message(value,kind=''){status.textContent=value;status.className=kind}
 async function load(){try{const r=await fetch('/edge/web/label-templates');const body=await r.json();const items=body.templates||[];template.innerHTML='';if(!items.length){template.innerHTML='<option>没有可用标签模板</option>';message('请在 Windows 应用中为标签模板配置在线打印机。','error');return}for(const item of items){const o=document.createElement('option');o.value=item.Id;o.textContent=item.Name+' · '+item.WidthMillimeters+' x '+item.HeightMillimeters+' mm';o.dataset.prefix=item.LabelQrPrefix||'';template.append(o)}template.disabled=false;button.disabled=false;prefix.value=template.selectedOptions[0].dataset.prefix||''}catch{template.innerHTML='<option>无法读取标签模板</option>';message('无法连接边缘服务。','error')}}
 template.addEventListener('change',()=>{prefix.value=template.selectedOptions[0].dataset.prefix||''});
-button.addEventListener('click',async()=>{const value=text.value.trim();if(!value){message('请输入标签内容。','error');text.focus();return}button.disabled=true;message('正在提交打印任务...');try{const r=await fetch('/edge/web/label-jobs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({template_id:template.value,text:value,prefix:prefix.value.trim(),copies:Number(copies.value)})});const body=await r.json();if(!r.ok)throw new Error(body.message||body.code||'提交失败');message('任务已进入打印队列：'+body.job.id,'success');text.value='';text.focus()}catch(e){message(e.message||'提交失败，请稍后重试。','error')}finally{button.disabled=false}});load();
+button.addEventListener('click',async()=>{
+ const value=text.value.trim();
+ if(!value){message('请输入标签内容。','error');text.focus();return}
+ button.disabled=true;
+ message('正在通过本地直连提交打印任务...');
+ try{
+  const payload=JSON.stringify({template_id:template.value,text:value,prefix:prefix.value.trim(),copies:Number(copies.value)});
+  const storageKey='fscm.pending.label:'+payload;
+  const key=sessionStorage.getItem(storageKey)||Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+  sessionStorage.setItem(storageKey,key);
+  const r=await fetch('/edge/web/label-jobs',{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':key},body:payload});
+  const body=await r.json();
+  if(!r.ok)throw new Error(body.message||body.code||'提交失败');
+  if(!body.job?.id)throw new Error('任务回执不完整，请在本页使用相同内容重试。');
+  sessionStorage.removeItem(storageKey);
+  message('本地直连 · '+(body.duplicate?'已受理，无需重复打印':'任务已进入打印队列')+' · '+body.job.id,'success');
+  text.value='';text.focus()
+ }catch(e){message(e.message||'回执未确认，请在本页使用相同内容重试。','error')}
+ finally{button.disabled=false}
+});load();
 </script></body></html>`
 
 type webLabelPrintRequest struct {
@@ -104,10 +123,15 @@ func createDirectPrintJob(c *gin.Context, service *printing.Service, availabilit
 	if len(managers) > 0 {
 		manager = managers[0]
 	}
-	leased := c.GetHeader("X-FSCM-Offline-Lease") != ""
-	if leased {
-		body, err := io.ReadAll(io.LimitReader(c.Request.Body, 1024*1024+1))
-		if err != nil || len(body) > 1024*1024 || manager == nil {
+	// Windows can reset a connection closed with unread POST data, hiding
+	// the explicit pre-enqueue rejection that permits safe center fallback.
+	body, err := io.ReadAll(io.LimitReader(c.Request.Body, 1024*1024+1))
+	if err != nil || len(body) > 1024*1024 {
+		writeDirectPrintError(c, http.StatusBadRequest, "INVALID_DIRECT_PRINT_REQUEST", "Invalid or oversized direct print request.")
+		return
+	}
+	if c.GetHeader("X-FSCM-Offline-Lease") != "" {
+		if manager == nil {
 			writeDirectPrintError(c, 403, "PRINT_LEASE_INVALID", "离线打印授权不可用")
 			return
 		}
@@ -115,7 +139,6 @@ func createDirectPrintJob(c *gin.Context, service *printing.Service, availabilit
 			writeDirectPrintError(c, 403, "PRINT_LEASE_INVALID", err.Error())
 			return
 		}
-		c.Request.Body = io.NopCloser(bytes.NewReader(body))
 	} else {
 		authorization := strings.TrimSpace(c.GetHeader("Authorization"))
 		if authorization == "" {
@@ -135,6 +158,7 @@ func createDirectPrintJob(c *gin.Context, service *printing.Service, availabilit
 			return
 		}
 	}
+	c.Request.Body = io.NopCloser(bytes.NewReader(body))
 	var request directPrintRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
 		writeDirectPrintError(c, http.StatusBadRequest, "INVALID_DIRECT_PRINT_REQUEST", "Invalid direct print request.")
@@ -327,7 +351,7 @@ func createManualTextJob(c *gin.Context, service *printing.Service, availability
 	if request.Copies < 1 {
 		request.Copies = 1
 	}
-	if request.Copies > 100 {
+	if request.Copies > printing.MaxCopiesPerContent {
 		c.JSON(http.StatusBadRequest, gin.H{"code": "INVALID_LABEL_COPIES", "message": "打印份数必须在 1 到 5 之间。"})
 		return
 	}
@@ -348,14 +372,19 @@ func createManualTextJob(c *gin.Context, service *printing.Service, availability
 		return
 	}
 
+	key := strings.TrimSpace(c.GetHeader("Idempotency-Key"))
+	if key != "" {
+		key = "web-" + key
+	}
 	qrPayload := request.Prefix + request.Text
 	job, duplicate, err := service.Create(printing.Request{
-		Source:        "web",
-		TemplateID:    selected.ID,
-		Kind:          "manual_text",
-		Text:          request.Text,
-		QRCodeContent: qrPayload,
-		Copies:        request.Copies,
+		Source:         "web",
+		IdempotencyKey: key,
+		TemplateID:     selected.ID,
+		Kind:           "manual_text",
+		Text:           request.Text,
+		QRCodeContent:  qrPayload,
+		Copies:         request.Copies,
 		Items: []printing.Item{{
 			SKUCode:       request.Text,
 			QRCodeContent: qrPayload,
@@ -363,6 +392,10 @@ func createManualTextJob(c *gin.Context, service *printing.Service, availability
 		}},
 	})
 	if err != nil {
+		if errors.Is(err, printing.ErrIdempotencyConflict) {
+			c.JSON(http.StatusConflict, gin.H{"code": "IDEMPOTENCY_CONFLICT"})
+			return
+		}
 		if errors.Is(err, printing.ErrPrintCopiesExceeded) {
 			c.JSON(http.StatusBadRequest, gin.H{"code": "PRINT_COPIES_LIMIT_EXCEEDED", "message": err.Error()})
 			return

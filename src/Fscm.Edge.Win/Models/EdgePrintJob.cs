@@ -15,6 +15,14 @@ public sealed class EdgePrintJob
     [JsonPropertyName("source")]
     public string Source { get; set; } = string.Empty;
 
+    [JsonIgnore]
+    public string RouteName => Source switch
+    {
+        "center" => "中心转发",
+        "mobile-app" or "web" or "lan" => "本地直连",
+        _ => Source,
+    };
+
     [JsonPropertyName("printer")]
     public string Printer { get; set; } = string.Empty;
 

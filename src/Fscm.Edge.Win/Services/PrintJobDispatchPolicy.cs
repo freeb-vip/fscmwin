@@ -11,9 +11,13 @@ public static class PrintJobDispatchPolicy
 {
     public const int MaxCopiesPerContent = 5;
 
+    public static bool CanRetry(EdgePrintJob job) =>
+        job.Status == "failed" && job.StartedAt is null && job.Source != "center" && job.RemoteBatchId is null;
+
     public static bool IsTextLabel(string? kind)
     {
-        return string.Equals(kind, "manual_text", StringComparison.OrdinalIgnoreCase) ||
+        return string.Equals(kind, "custom_label", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(kind, "manual_text", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(kind, "batch_content", StringComparison.OrdinalIgnoreCase);
     }
 

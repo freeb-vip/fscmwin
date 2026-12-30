@@ -15,6 +15,7 @@ import (
 const MaxCopiesPerContent = 5
 
 var (
+	ErrAlreadyPrinting     = errors.New("job already claimed for printing")
 	ErrIdempotencyConflict = errors.New("idempotency key already belongs to a different print request")
 	ErrPrintCopiesExceeded = errors.New("print protection blocked copies above the content limit")
 )
@@ -290,6 +291,14 @@ func (s *Service) SetStatusWithError(id, status, jobError string) (Job, bool, er
 	for i := range s.jobs {
 		if s.jobs[i].ID == id {
 			job := s.jobs[i]
+			if status == "queued" {
+				// Only a local failure before the worker took ownership is safe to retry.
+				// A lost printer acknowledgement cannot prove that no paper came out.
+				if job.Status != "failed" || job.StartedAt != nil || job.RemoteJobID != 0 {
+					return job, true, nil
+				}
+				job.FinishedAt = nil
+			}
 			// A queued snapshot may still be held by the Windows worker when an
 			// operator stops its batch. Keep terminal states sticky so that stale
 			// workers cannot restart or overwrite a cancelled job.
@@ -298,6 +307,9 @@ func (s *Service) SetStatusWithError(id, status, jobError string) (Job, bool, er
 			}
 			if isTerminalPrintStatus(job.Status) && status != "queued" {
 				return job, true, nil
+			}
+			if status == "printing" && job.Status == "printing" {
+				return job, true, ErrAlreadyPrinting
 			}
 			if status == "printing" && job.Status != "queued" {
 				return job, true, nil
@@ -517,7 +529,7 @@ func requestContentCopies(req Request) (map[string]int, error) {
 		return nil, ErrPrintCopiesExceeded
 	}
 	kind := strings.ToLower(strings.TrimSpace(req.Kind))
-	if kind == "manual_text" || kind == "batch_content" {
+	if kind == "manual_text" || kind == "batch_content" || kind == "custom_label" {
 		if err := add(first(req.QRCodeContent, req.Text), req.Copies); err != nil {
 			return nil, err
 		}

@@ -899,7 +899,9 @@
                     <ComboBox x:Name="PrintStatusFilter" Width="126" Height="36" Margin="0,0,8,0" SelectedIndex="0" SelectionChanged="OnPrintFilterChanged">
                       <ComboBoxItem Content="全部状态" Tag="all" />
                       <ComboBoxItem Content="排队中" Tag="queued" />
-                      <ComboBoxItem Content="已完成" Tag="done" />
+                      <ComboBoxItem Content="打印中" Tag="printing" />
+                      <ComboBoxItem Content="已完成" Tag="completed" />
+                      <ComboBoxItem Content="已中断" Tag="interrupted" />
                       <ComboBoxItem Content="失败" Tag="failed" />
                     </ComboBox>
                     <Button Margin="0,0,8,0" Click="OnPullPrintJobsClick" Content="主动领取" Style="{StaticResource PrimaryButtonStyle}" />
@@ -910,7 +912,7 @@
                 <DataGrid x:Name="PrintJobsGrid" Grid.Row="1" Margin="0,20,0,0" MinHeight="560" ItemsSource="{Binding}">
                   <DataGrid.Columns>
                     <DataGridTextColumn Header="任务 ID" Binding="{Binding Id}" Width="150" />
-                    <DataGridTextColumn Header="来源" Binding="{Binding Source}" Width="105" />
+                    <DataGridTextColumn Header="来源" Binding="{Binding RouteName}" Width="105" />
                     <DataGridTextColumn Header="打印机" Binding="{Binding Printer}" Width="180" />
                     <DataGridTextColumn Header="规格" Binding="{Binding Template}" Width="155" />
                     <DataGridTemplateColumn Header="状态" Width="100">

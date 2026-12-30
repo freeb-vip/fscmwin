@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,6 +32,8 @@ type Manager struct {
 	mu           sync.Mutex
 	running      bool
 	ticketKey    ed25519.PublicKey
+	keyReady     atomic.Bool
+	lastStatus   atomic.Pointer[Status]
 	autoFailures int
 	nextAutoAt   time.Time
 }
@@ -94,14 +97,13 @@ func (m *Manager) SetTicketPublicKey(encoded string) {
 	}
 	m.mu.Lock()
 	m.ticketKey = append(ed25519.PublicKey(nil), value...)
+	m.keyReady.Store(true)
 	m.store.db.Exec(`INSERT INTO catalog_trusted_keys(namespace_id,node_id,public_key) VALUES(?,?,?) ON CONFLICT(namespace_id,node_id) DO UPDATE SET public_key=excluded.public_key`, m.cfg.NamespaceID, m.cfg.NodeID, encoded)
 	m.mu.Unlock()
 }
 
 func (m *Manager) TicketKeyReady() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return len(m.ticketKey) == ed25519.PublicKeySize
+	return m.keyReady.Load()
 }
 
 func (m *Manager) AuthorizeTicket(value string) error {
@@ -111,7 +113,22 @@ func (m *Manager) AuthorizeTicket(value string) error {
 	return validateTicket(value, key, m.cfg.NamespaceID, m.cfg.NodeID)
 }
 
-func (m *Manager) Status() (Status, error) { return m.store.Status(m.cfg.NamespaceID) }
+func (m *Manager) Status() (Status, error) {
+	status, err := m.store.Status(m.cfg.NamespaceID)
+	if err == nil {
+		m.lastStatus.Store(&status)
+	}
+	return status, err
+}
+
+// ProbeStatus is a discovery hint only. Never wait on SQLite during LAN discovery.
+func (m *Manager) ProbeStatus() Status {
+	if status := m.lastStatus.Load(); status != nil {
+		return *status
+	}
+	return Status{}
+}
+
 func (m *Manager) SearchProducts(keyword string) ([]Product, error) {
 	return m.store.SearchProducts(m.cfg.NamespaceID, keyword)
 }
@@ -514,6 +531,7 @@ func (m *Manager) begin() bool {
 	return true
 }
 func (m *Manager) finishManualSync(err error) {
+	_, _ = m.Status()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.running = false
@@ -524,6 +542,7 @@ func (m *Manager) finishManualSync(err error) {
 }
 
 func (m *Manager) finishAutomaticSync(err error) {
+	_, _ = m.Status()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.running = false

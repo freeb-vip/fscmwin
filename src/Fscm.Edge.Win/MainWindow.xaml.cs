@@ -85,7 +85,6 @@ public partial class MainWindow : Window
         new() { Id = "custom", Name = "自定义尺寸" },
     ];
 
-    private EdgeCenterRegistrationResult? _lastRegistration;
     private RemoteCenterStatus? _lastRemoteStatus;
     private AppUpdateRelease? _availableUpdate;
     private bool _allowExit;
@@ -665,9 +664,26 @@ public partial class MainWindow : Window
         await RefreshCacheStatusAsync();
     }
 
-    private void OnRetryPrintJobClick(object sender, RoutedEventArgs e)
+    private async void OnRetryPrintJobClick(object sender, RoutedEventArgs e)
     {
-        MessageBox.Show("失败任务重试入口已预留，接入真实打印执行后会调用本地 edge 重试接口。", "FSCM Edge");
+        if (PrintJobsGrid.SelectedItem is not EdgePrintJob job || !PrintJobDispatchPolicy.CanRetry(job))
+        {
+            MessageBox.Show("请选择打印前失败的本地任务。已开始打印、已中断或中心下发的任务请先核对打印记录。", "FSCM Edge");
+            return;
+        }
+
+        if (MessageBox.Show($"确认打印机已恢复且任务 {job.Id} 尚未出纸？将使用原任务重试。", "FSCM Edge",
+            MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
+        var updated = await _runtime.UpdatePrintJobStatusAsync(job.Id, "queued");
+        if (updated?.Status != "queued")
+        {
+            MessageBox.Show("未确认任务重新入队，请刷新并核对状态。", "FSCM Edge");
+        }
+        await RefreshPrintJobsAsync();
     }
 
     private async void OnRefreshPrintersClick(object sender, RoutedEventArgs e)
@@ -1720,11 +1736,6 @@ public partial class MainWindow : Window
         HeaderStatusDetailText.Text = "正在启动本地服务";
         var status = await _runtime.StartAsync();
         ApplyRuntimeStatus(status);
-        if (status.IsHealthy)
-        {
-            _lastRegistration = await _runtime.GetRuntimeRegistrationAsync();
-            ApplyRegistrationStatus(_lastRegistration);
-        }
     }
 
     private async Task<bool> RefreshAllAsync(bool forceRemoteCheck = false, bool showProgress = false)
@@ -1765,12 +1776,6 @@ public partial class MainWindow : Window
 
             ApplyRemoteStatus(_lastRemoteStatus);
 
-            if (status.IsHealthy && (_lastRegistration is null || forceRemoteCheck))
-            {
-                _lastRegistration = await _runtime.GetRuntimeRegistrationAsync();
-            }
-
-            ApplyRegistrationStatus(_lastRegistration);
             var printers = _printerService.GetPrinters();
             ApplyPrinterSnapshot(printers);
             await _runtime.SyncPrintInventoryAsync(printers.Where(printer => printer.IsAvailable).Select(printer => printer.Name));
@@ -2016,7 +2021,9 @@ public partial class MainWindow : Window
                     var started = await _runtime.UpdatePrintJobStatusAsync(job.Id, "printing");
                     if (started is null || !string.Equals(started.Status, "printing", StringComparison.OrdinalIgnoreCase))
                     {
-                        continue;
+                        // Another worker may own the job, or the acknowledgement was lost.
+                        await ReloadLocalPrintJobsAsync();
+                        break;
                     }
 
                     settings.PrintTemplate = template.Id;
@@ -3830,16 +3837,17 @@ public partial class MainWindow : Window
 
     private void ApplyRuntimeStatus(EdgeRuntimeStatus status)
     {
+        ApplyRegistrationStatus(status.Registration);
         var badge = status.IsHealthy ? BadgeKind.Success : status.IsRunning ? BadgeKind.Warning : BadgeKind.Error;
-        var headerText = status.IsHealthy ? "运行正常" : status.IsRunning ? "服务启动中" : "服务不可用";
-        var localText = status.IsHealthy ? "健康运行" : status.IsRunning ? "启动中" : "不可用";
+        var headerText = status.IsHealthy ? "运行正常" : status.IsRunning ? "服务未就绪" : "服务不可用";
+        var localText = status.IsHealthy ? "健康运行" : status.IsRunning ? "未就绪" : "不可用";
         SetBadge(HeaderStatusPill, HeaderStatusText, headerText, badge);
         HeaderStatusDot.Fill = HeaderStatusText.Foreground;
         HeaderStatusDetailText.Foreground = HeaderStatusText.Foreground;
         HeaderStatusDetailText.Text = status.IsHealthy
             ? $"健康检测通过 · {DateTimeOffset.Now:HH:mm:ss}"
             : status.IsRunning
-                ? $"等待健康响应 · 端口 {status.Port}"
+                ? $"健康检查未通过 · 端口 {status.Port}"
                 : $"健康检测失败 · {DateTimeOffset.Now:HH:mm:ss}";
         SetBadge(LocalStatusBadge, LocalStatusText, localText, badge);
         LocalStatusMessageText.Text = status.IsHealthy
@@ -3900,9 +3908,15 @@ public partial class MainWindow : Window
         }
 
         var selected = (PrintStatusFilter.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "all";
-        PrintJobsGrid.ItemsSource = selected == "all"
+        var selectedId = (PrintJobsGrid.SelectedItem as EdgePrintJob)?.Id;
+        var visible = selected == "all"
             ? _allPrintJobs.ToList()
             : _allPrintJobs.Where(job => string.Equals(job.Status, selected, StringComparison.OrdinalIgnoreCase)).ToList();
+        PrintJobsGrid.ItemsSource = visible;
+        if (selectedId is not null)
+        {
+            PrintJobsGrid.SelectedItem = visible.FirstOrDefault(job => job.Id == selectedId);
+        }
     }
 
     private void SetPage(string tag)

@@ -3,6 +3,7 @@
 // Copyright (C) Leszek Pomianowski and WPF UI Contributors.
 // All Rights Reserved.
 
+using System.Text.Json;
 using Fscm.Edge.Win.Services;
 using Xunit;
 
@@ -10,6 +11,30 @@ namespace Fscm.Edge.Win.UnitTests;
 
 public sealed class EdgeRuntimeManagerServiceTests
 {
+    [Theory]
+    [InlineData("""{"registered":false,"last_success_at":"0001-01-01T00:00:00Z"}""", false, false)]
+    [InlineData("""{"registered":true,"last_error":"registry returned 401"}""", true, false)]
+    [InlineData("""{"registered":true}""", true, true)]
+    [InlineData("""{"registered":false,"last_success_at":"2026-12-26T13:00:00Z"}""", true, true)]
+    public void LocalHealthIsIndependentOfCenterRegistration(string registration, bool attempted, bool succeeded)
+    {
+        using var document = JsonDocument.Parse($$"""{"status":"ok","mode":"proxy","registration":{{registration}} }""");
+        var result = EdgeRuntimeManager.ParseLocalHealth(document.RootElement);
+        Assert.NotNull(result);
+        Assert.Equal(attempted, result.Attempted);
+        Assert.Equal(succeeded, result.Succeeded);
+    }
+
+    [Theory]
+    [InlineData("""{"status":"ok"}""")]
+    [InlineData("""{"status":"failed","mode":"proxy"}""")]
+    [InlineData("""{"status":"ok","mode":"other"}""")]
+    public void RejectsNonEdgeHealthResponses(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        Assert.Null(EdgeRuntimeManager.ParseLocalHealth(document.RootElement));
+    }
+
     [Theory]
     [InlineData("STATE              : 1  STOPPED", 1)]
     [InlineData("STATE              : 2  START_PENDING", 2)]

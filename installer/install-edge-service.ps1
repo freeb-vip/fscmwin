@@ -148,12 +148,13 @@ function Wait-ServiceHealth(
     [int]$Port,
     [string]$ErrorLogPath,
     [string]$StartFailure = "") {
-    $healthUrl = "http://127.0.0.1:$Port/edge/health"
+    $healthUrl = "http://127.0.0.1:$Port/edge/health?brief=1"
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     do {
         try {
             $response = Invoke-WebRequest -Uri $healthUrl -UseBasicParsing -TimeoutSec 2
-            if ($response.StatusCode -eq 200) {
+            $health = $response.Content | ConvertFrom-Json
+            if ($response.StatusCode -eq 200 -and $health.status -eq "ok" -and $health.mode -eq "proxy") {
                 return
             }
         } catch {

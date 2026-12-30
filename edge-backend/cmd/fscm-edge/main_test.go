@@ -16,6 +16,28 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func TestBriefHealthSkipsOptionalDiagnostics(t *testing.T) {
+	router := gin.New()
+	called := false
+	router.GET("/edge/health", healthHandler(registry.New(registry.Config{}), func(c *gin.Context) {
+		called = true
+		c.Status(http.StatusNoContent)
+	}))
+
+	brief := httptest.NewRecorder()
+	router.ServeHTTP(brief, httptest.NewRequest(http.MethodGet, "/edge/health?brief=1", nil))
+	if called || brief.Code != http.StatusOK || !strings.Contains(brief.Body.String(), `"status":"ok"`) ||
+		!strings.Contains(brief.Body.String(), `"registered":false`) {
+		t.Fatalf("local readiness should not depend on registration or diagnostics: %s", brief.Body)
+	}
+
+	full := httptest.NewRecorder()
+	router.ServeHTTP(full, httptest.NewRequest(http.MethodGet, "/edge/health", nil))
+	if !called || full.Code != http.StatusNoContent {
+		t.Fatal("full health request did not run diagnostics")
+	}
+}
+
 func TestCatalogCapabilitiesRequireReadyCatalog(t *testing.T) {
 	withoutCatalog := catalogCapabilities(catalog.Status{Ready: false, BoxLabelsReady: false})
 	withSKUCatalog := catalogCapabilities(catalog.Status{Ready: true, BoxLabelsReady: false})

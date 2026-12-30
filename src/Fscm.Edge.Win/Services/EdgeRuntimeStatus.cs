@@ -15,6 +15,8 @@ public sealed class EdgeRuntimeStatus
 
     public bool IsHealthy { get; init; }
 
+    public EdgeCenterRegistrationResult? Registration { get; init; }
+
     public int Port { get; init; }
 
     public int? ProcessId { get; init; }
